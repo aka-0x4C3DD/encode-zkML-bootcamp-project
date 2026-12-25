@@ -1,0 +1,38 @@
+/* Custom styles complementing Bootstrap 5.3 */
+
+.hero-section {
+    padding: 48px 0;
+    background: linear-gradient(135deg, #274472, #41729f);
+    color: #ffffff;
+    margin-bottom: 24px;
+}
+
+.chart-container {
+    position: relative;
+    height: 300px;
+    width: 100%;
+    margin-bottom: 16px;
+}
+
+.post-sample {
+    max-height: 320px;
+    overflow-y: auto;
+    border: 1px solid #dee2e6;
+    border-radius: 8px;
+}
+
+.footer {
+    padding: 20px 0;
+    background-color: #f8f9fa;
+    text-align: center;
+    border-top: 1px solid #dee2e6;
+}
+
+.loader {
+    display: none;
+}
+
+.result-card {
+    display: none;
+    margin-top: 24px;
+}
