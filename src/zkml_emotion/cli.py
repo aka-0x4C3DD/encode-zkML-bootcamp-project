@@ -1,0 +1,239 @@
+"""Unified CLI for model export, backend preparation, analysis, and web serving."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import html
+import logging
+import os
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+from zkml_emotion.config import Settings
+from zkml_emotion.domain.models import EMOTION_COLORS, AnalysisResult, PrivacyMode
+from zkml_emotion.io_safe import write_text_artifact
+from zkml_emotion.logging_config import configure_logging
+from zkml_emotion.services.pipeline import AnalysisService
+
+logger = logging.getLogger(__name__)
+
+
+def visualize_emotions(result: AnalysisResult, output_path: Path) -> Path:
+    """Render an XML-escaped SVG bar chart of emotion counts to output_path."""
+    output_path = Path(output_path).resolve()
+    labels = list(result.emotion_counts.keys())
+    values = [int(result.emotion_counts[lbl]) for lbl in labels]
+    max_val = max(values) if values and max(values) > 0 else 1
+
+    width = 760
+    height = 380
+    chart_top = 56
+    chart_bottom = 300
+    chart_height = chart_bottom - chart_top
+    bar_slot = (width - 80) / max(1, len(labels))
+    bar_width = min(64.0, bar_slot * 0.65)
+
+    title_raw = (
+        f"Emotion Analysis ({result.privacy.get('mode')}, "
+        f"verified={result.privacy.get('verified')})"
+    )
+    subtitle_raw = f"Overall: {result.overall_emotion} | Profile: {result.classifier_profile}"
+
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
+        f'viewBox="0 0 {width} {height}" role="img" aria-label="Emotion analysis chart">',
+        '<rect width="100%" height="100%" fill="#ffffff"/>',
+        f'<text x="{width // 2}" y="30" text-anchor="middle" '
+        f'font-family="sans-serif" font-size="18" font-weight="bold" fill="#212529">'
+        f"{html.escape(title_raw, quote=True)}</text>",
+        f'<line x1="40" y1="{chart_bottom}" x2="{width - 40}" y2="{chart_bottom}" '
+        'stroke="#6c757d" stroke-width="1"/>',
+    ]
+
+    for idx, (label, val) in enumerate(zip(labels, values, strict=True)):
+        bar_h = (val / max_val) * chart_height
+        x = 40 + idx * bar_slot + (bar_slot - bar_width) / 2.0
+        y = chart_bottom - bar_h
+        color = EMOTION_COLORS.get(label, "#A9A9A9")
+        parts.append(
+            f'<rect x="{x:.1f}" y="{y:.1f}" width="{bar_width:.1f}" '
+            f'height="{bar_h:.1f}" fill="{html.escape(color, quote=True)}" rx="4"/>'
+        )
+        parts.append(
+            f'<text x="{x + bar_width / 2.0:.1f}" y="{y - 6:.1f}" text-anchor="middle" '
+            f'font-family="sans-serif" font-size="12" fill="#212529">{val}</text>'
+        )
+        parts.append(
+            f'<text x="{x + bar_width / 2.0:.1f}" y="{chart_bottom + 20}" text-anchor="middle" '
+            f'font-family="sans-serif" font-size="12" fill="#212529">'
+            f"{html.escape(label, quote=True)}</text>"
+        )
+
+    parts.append(
+        f'<text x="{width // 2}" y="{height - 18}" text-anchor="middle" '
+        f'font-family="sans-serif" font-size="13" fill="#495057">'
+        f"{html.escape(subtitle_raw, quote=True)}</text>"
+    )
+    parts.append("</svg>\n")
+    return write_text_artifact(output_path.parent, output_path.name, "\n".join(parts))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build argument parser supporting modern subcommands and legacy flags."""
+    parser = argparse.ArgumentParser(
+        prog="zkml-emotion",
+        description="Privacy-preserving Bluesky emotion analysis CLI.",
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    sub.add_parser("export-model", help="Export active classification head to ONNX.")
+
+    prep = sub.add_parser("prepare-backend", help="Prepare privacy backend artifacts.")
+    prep.add_argument("--backend", choices=["fhe", "zkp", "mock_zk", "plaintext"], default=None)
+    prep.add_argument("--check", action="store_true", help="Exit 0 iff prepared & verified.")
+
+    analyze_p = sub.add_parser("analyze", help="Analyze Bluesky posts for a question.")
+    analyze_p.add_argument("--question", required=True, help="Question or topic to analyze.")
+    analyze_p.add_argument("--limit", type=int, default=20, help="Max posts to analyze.")
+    analyze_p.add_argument("--backend", choices=["fhe", "zkp", "mock_zk", "plaintext"])
+    analyze_p.add_argument("--username", help="Optional Bluesky handle/email.")
+    analyze_p.add_argument("--password", type=str, help=argparse.SUPPRESS)
+    analyze_p.add_argument(
+        "--prompt-password",
+        action="store_true",
+        help="Prompt securely for Bluesky app password (or set ZKML_BLUESKY_APP_PASSWORD).",
+    )
+    analyze_p.add_argument("--visualize", action="store_true", help="Save summary PNG chart.")
+
+    serve_p = sub.add_parser("serve", help="Start web UI server.")
+    serve_p.add_argument("--host", default=None)
+    serve_p.add_argument("--port", type=int, default=None)
+
+    # Legacy compatibility flags
+    parser.add_argument("--export-model", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--prepare-fhe", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--prepare-ezkl", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--question", type=str, help=argparse.SUPPRESS)
+    parser.add_argument("--limit", type=int, default=20, help=argparse.SUPPRESS)
+    parser.add_argument("--backend", choices=["fhe", "zkp", "mock_zk", "plaintext"], default=None)
+    parser.add_argument("--username", type=str, help=argparse.SUPPRESS)
+    parser.add_argument("--password", type=str, help=argparse.SUPPRESS)
+    parser.add_argument("--prompt-password", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--visualize", action="store_true", help=argparse.SUPPRESS)
+    return parser
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    service: AnalysisService | None = None,
+) -> int:
+    """CLI entry point returning an integer exit code."""
+    configure_logging()
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if getattr(args, "password", None):
+        print(
+            "Error: --password CLI flag is disabled for security. "
+            "Set ZKML_BLUESKY_APP_PASSWORD or pass --prompt-password.",
+            file=sys.stderr,
+        )
+        return 2
+
+    settings = Settings()
+    svc = service or AnalysisService(settings=settings)
+    cmd = args.command
+
+    if cmd == "export-model" or getattr(args, "export_model", False):
+        exported = svc.export_head_onnx()
+        print(f"Exported ONNX head to {exported.onnx_path} (diff={exported.max_abs_diff:.2e})")
+        return 0
+
+    if cmd == "prepare-backend" or args.prepare_fhe or args.prepare_ezkl:
+        return _handle_prepare(args, svc)
+
+    if cmd == "analyze" or args.question:
+        return _handle_analyze(args, svc, svc.settings)
+
+    if cmd == "serve":
+        from zkml_emotion.web import create_app
+
+        app = create_app(settings=settings)
+        host = args.host or settings.flask_host
+        port = args.port or settings.flask_port
+        app.run(host=host, port=port, debug=settings.flask_debug)
+        return 0
+
+    parser.print_help()
+    return 0
+
+
+def _handle_prepare(args: argparse.Namespace, svc: AnalysisService) -> int:
+    """Execute prepare-backend command or --check gate."""
+    mode: PrivacyMode | None = args.backend
+    if args.prepare_fhe:
+        mode = "fhe"
+    elif args.prepare_ezkl:
+        mode = "zkp"
+
+    if getattr(args, "check", False):
+        ok = svc.is_backend_prepared(mode)
+        print("prepared=true" if ok else "prepared=false")
+        return 0 if ok else 1
+
+    readiness = svc.prepare_backend(mode)
+    print(
+        f"Prepared backend={readiness.backend} profile={readiness.classifier_profile} "
+        f"digest={readiness.artifacts_digest[:12]} dir={readiness.artifact_dir}"
+    )
+    return 0
+
+
+def _handle_analyze(
+    args: argparse.Namespace,
+    svc: AnalysisService,
+    settings: Settings,
+) -> int:
+    """Run full privacy-preserving analysis and print honest result summary."""
+    creds: tuple[str, str] | None = None
+    if args.username:
+        secret = os.environ.get("ZKML_BLUESKY_APP_PASSWORD", "")
+        if not secret and getattr(args, "prompt_password", False):
+            secret = getpass.getpass("Bluesky app password: ")
+        if secret:
+            creds = (args.username, secret)
+
+    mode: PrivacyMode | None = args.backend
+    result = svc.analyze_question(
+        question=args.question,
+        limit=args.limit,
+        backend_mode=mode,
+        credentials=creds,
+    )
+    if result.post_count == 0:
+        print("No posts found for the given question.")
+        return 1
+
+    if args.visualize:
+        out_path = settings.resolve_results_dir() / "emotion_analysis.svg"
+        visualize_emotions(result, out_path)
+        print(f"Saved chart: {out_path}")
+
+    print("\n--- Emotion Analysis Results ---")
+    print(f"Question: {result.question}")
+    print(f"Classifier: {result.classifier_profile} ({result.head_architecture})")
+    print(
+        f"Backend: {result.privacy['mode']} | verified={result.privacy['verified']} | "
+        f"is_mock={result.privacy['is_mock']} | boundary={result.privacy['privacy_boundary']}"
+    )
+    print(f"Posts analyzed: {result.post_count} (fetched={result.fetched_count})")
+    print(f"Overall emotion: {result.overall_emotion}")
+    for emotion, count in result.emotion_counts.items():
+        print(f"  - {emotion}: {count}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
