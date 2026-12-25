@@ -1,0 +1,9 @@
+exclude:
+  paths:
+    - runtime_artifacts
+    - .venv
+
+autofix:
+  fix_context: AGENTS.md
+  pr_config:
+    commit_prefix: "fix(security):"
