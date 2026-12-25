@@ -15,7 +15,6 @@ dependencies = [
     "flask-limiter>=3.8,<5.0",
     "flask-wtf>=1.2.2,<2.0",
     "gunicorn>=23.0,<28.0",
-    "matplotlib>=3.9,<4.0",
     "model2vec>=0.4.0,<1.0",
     "numpy>=2.0,<3.0",
     "onnx>=1.17,<2.0",
@@ -72,7 +71,7 @@ max-complexity = 10
 convention = "google"
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**/*.py" = ["S101", "D100", "D101", "D102", "D103", "D107"]
+"tests/**/*.py" = ["S101", "S105", "S106", "D100", "D101", "D102", "D103", "D107"]
 "src/main.py" = ["D100"]
 "run_web_app.py" = ["D100"]
 
@@ -84,6 +83,7 @@ warn_unused_ignores = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = [".", "src"]
 addopts = "-ra"
 
 [tool.coverage.run]
