@@ -172,3 +172,14 @@ cython_debug/
 
 # PyPI configuration file
 .pypirc
+
+# zkML runtime & generated artifacts (do not commit keys, models, or setup logs)
+models/
+fhe_files/
+ezkl_files/
+runtime_artifacts/
+results/
+setup_log_*.txt
+tools/
+tee.exe
+!src/zkml_emotion/ml/assets/
