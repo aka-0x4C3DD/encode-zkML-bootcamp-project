@@ -1,0 +1,51 @@
+"""Domain exceptions and data contracts for zkML emotion analysis."""
+
+from zkml_emotion.domain.exceptions import (
+    AuthenticationError,
+    ConfigurationError,
+    ExternalServiceError,
+    JobQueueFullError,
+    ModelLoadError,
+    PrivacyBackendError,
+    ValidationError,
+    ZkmlError,
+)
+from zkml_emotion.domain.models import (
+    EMOTION_COLORS,
+    EMOTION_LABELS,
+    AnalysisResult,
+    BackendReadiness,
+    ClassificationHeadSpec,
+    ClassifierProfile,
+    JobRecord,
+    JobStatus,
+    PostEmotionBreakdown,
+    PostRecord,
+    PrivacyExecutionResult,
+    PrivacyMode,
+    QueryPlan,
+)
+
+__all__ = [
+    "AnalysisResult",
+    "AuthenticationError",
+    "BackendReadiness",
+    "ClassificationHeadSpec",
+    "ClassifierProfile",
+    "ConfigurationError",
+    "EMOTION_COLORS",
+    "EMOTION_LABELS",
+    "ExternalServiceError",
+    "JobQueueFullError",
+    "JobRecord",
+    "JobStatus",
+    "ModelLoadError",
+    "PostEmotionBreakdown",
+    "PostRecord",
+    "PrivacyBackendError",
+    "PrivacyExecutionResult",
+    "PrivacyMode",
+    "QueryPlan",
+    "ValidationError",
+    "ZkmlError",
+]

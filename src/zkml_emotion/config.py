@@ -1,0 +1,108 @@
+"""Runtime settings and configuration validation."""
+
+from __future__ import annotations
+
+import logging
+import os
+import secrets
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from zkml_emotion.domain.exceptions import ConfigurationError
+from zkml_emotion.domain.models import ClassifierProfile, PrivacyMode
+
+logger = logging.getLogger(__name__)
+
+_DEFAULT_BASE_DIR = Path(__file__).resolve().parents[2]
+
+
+class Settings(BaseSettings):
+    """Application settings loaded from environment variables with ZKML_ prefix."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="ZKML_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    env: Literal["development", "testing", "production"] = "development"
+    secret_key: str | None = None
+    base_dir: Path = Field(default=_DEFAULT_BASE_DIR)
+    runtime_dir: Path | None = None
+
+    privacy_backend: PrivacyMode = "fhe"
+    classifier_profile: ClassifierProfile = "potion_8m"
+
+    potion_model_id: str = "minishlab/potion-base-8M"
+    potion_revision: str = "bf8b056651a2c21b8d2565580b8569da283cab23"
+    hartmann_model_id: str = "j-hartmann/emotion-english-distilroberta-base"
+    hartmann_revision: str = "0e1cd914e3d46199ed785853e12b57304e04178b"
+    twitter_model_id: str = "cardiffnlp/twitter-roberta-base-emotion-multilabel-latest"
+    twitter_revision: str = "30a56d88e47e493f08f93c786d49c526550b55b9"
+
+    max_question_length: int = Field(default=500, ge=10, le=2000)
+    default_post_limit: int = Field(default=20, ge=1, le=50)
+    max_post_limit: int = Field(default=50, ge=1, le=100)
+    max_zkp_posts: int = Field(default=8, ge=1, le=10)
+    zkp_timeout_sec: float = Field(default=60.0, ge=5.0, le=600.0)
+    min_similarity: float = Field(default=0.12, ge=-1.0, le=1.0)
+
+    bluesky_public_appview: str = "https://public.api.bsky.app"
+    bluesky_timeout_sec: float = Field(default=10.0, ge=1.0, le=60.0)
+
+    flask_host: str = "127.0.0.1"
+    flask_port: int = Field(default=5000, ge=1, le=65535)
+    flask_debug: bool = False
+    session_cookie_secure: bool = False
+    rate_limit_enabled: bool = True
+
+    job_workers: int = Field(default=2, ge=1, le=8)
+    max_queued_jobs: int = Field(default=16, ge=1, le=128)
+    job_ttl_sec: int = Field(default=900, ge=30, le=86400)
+
+    def resolve_runtime_dir(self) -> Path:
+        """Return the resolved runtime artifacts directory."""
+        if self.runtime_dir is not None:
+            return Path(self.runtime_dir).resolve()
+        return self.base_dir.resolve() / "runtime_artifacts"
+
+    def resolve_models_dir(self) -> Path:
+        """Return directory for exported ONNX artifacts."""
+        return self.resolve_runtime_dir() / "models"
+
+    def resolve_fhe_dir(self) -> Path:
+        """Return directory for TenSEAL FHE public/client artifacts."""
+        return self.resolve_runtime_dir() / "fhe"
+
+    def resolve_ezkl_dir(self) -> Path:
+        """Return directory for EZKL circuit, VK, PK, and SRS artifacts."""
+        return self.resolve_runtime_dir() / "ezkl"
+
+    def resolve_results_dir(self) -> Path:
+        """Return directory for CLI visualization outputs."""
+        return self.resolve_runtime_dir() / "results"
+
+    def validate_security(self) -> str:
+        """Validate environment security invariants and return the active Flask secret key."""
+        if self.env == "production":
+            if self.flask_debug:
+                raise ConfigurationError("ZKML_FLASK_DEBUG cannot be enabled in production.")
+            if not self.secret_key or len(self.secret_key.strip()) < 32:
+                raise ConfigurationError(
+                    "ZKML_SECRET_KEY must be set (>= 32 chars) when ZKML_ENV=production."
+                )
+            return self.secret_key
+        if self.secret_key:
+            return self.secret_key
+        env_fallback = os.environ.get("FLASK_SECRET_KEY")
+        if env_fallback:
+            return env_fallback
+        if self.env == "development":
+            logger.warning(
+                "Using ephemeral secret key in development mode; set ZKML_SECRET_KEY to persist."
+            )
+        return secrets.token_hex(32)

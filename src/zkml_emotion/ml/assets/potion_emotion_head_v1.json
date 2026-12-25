@@ -1,0 +1,29 @@
+{
+  "profile_name": "potion_8m",
+  "architecture": "poly_mlp_2layer",
+  "input_dim": 256,
+  "hidden_dim": 64,
+  "output_dim": 7,
+  "labels": [
+    "anger",
+    "disgust",
+    "fear",
+    "joy",
+    "neutral",
+    "sadness",
+    "surprise"
+  ],
+  "poly_coeffs": [
+    0.125,
+    0.5,
+    0.0
+  ],
+  "sha256": "0f8283d6326458094848aad524e7e4c4a7ba5d7642fa367245d4cf96a5aa3503",
+  "encoder_model": "minishlab/potion-base-8M",
+  "encoder_revision": "bf8b056651a2c21b8d2565580b8569da283cab23",
+  "teacher_model": "j-hartmann/emotion-english-distilroberta-base",
+  "teacher_revision": "0e1cd914e3d46199ed785853e12b57304e04178b",
+  "corpus_size": 2450,
+  "val_accuracy": 0.4103,
+  "teacher_agreement": 0.5489
+}
