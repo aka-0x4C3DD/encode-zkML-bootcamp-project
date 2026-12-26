@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 import os
 import secrets
+import sys
 from pathlib import Path
 from typing import Literal
 
@@ -106,3 +108,33 @@ class Settings(BaseSettings):
                 "Using ephemeral secret key in development mode; set ZKML_SECRET_KEY to persist."
             )
         return secrets.token_hex(32)
+
+
+def _parse_leading_triplet(version_str: str) -> tuple[int, int, int]:
+    """Parse the leading three integer version components cleanly."""
+    parts: list[int] = []
+    for segment in version_str.split(".")[:3]:
+        prefix = "".join(itertools.takewhile(str.isdigit, segment))
+        if not prefix:
+            break
+        parts.append(int(prefix))
+    while len(parts) < 3:
+        parts.append(0)
+    return (parts[0], parts[1], parts[2])
+
+
+def verify_runtime_compatibility() -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    """Verify supported Python (>=3.12) and NumPy (>=2.5.5) runtime versions."""
+    py_ver = (int(sys.version_info[0]), int(sys.version_info[1]), int(sys.version_info[2]))
+    if py_ver < (3, 12, 0):
+        raise RuntimeError(
+            f"Unsupported Python runtime {py_ver}; requires Python >= (3, 12, 0)."
+        )
+    import numpy as np
+
+    np_ver = _parse_leading_triplet(str(np.__version__))
+    if np_ver < (2, 5, 5):
+        raise RuntimeError(
+            f"Unsupported NumPy version {np_ver}; requires NumPy >= (2, 5, 5)."
+        )
+    return py_ver, np_ver

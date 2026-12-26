@@ -31,6 +31,26 @@ if ! grep -Fq "target-version = \"py${PY_NODOT}\"" pyproject.toml; then
   exit 1
 fi
 
+if ! grep -Fq 'requires-python = ">=3.12,<3.14"' pyproject.toml; then
+  echo "ERROR: pyproject.toml requires-python must be >=3.12,<3.14." >&2
+  exit 1
+fi
+
+if ! grep -Fq 'numpy>=2.5.5' pyproject.toml; then
+  echo "ERROR: pyproject.toml must constrain numpy>=2.5.5." >&2
+  exit 1
+fi
+
+if grep -Eq '^numpy==2\.4\.' requirements.txt; then
+  echo "ERROR: requirements.txt pins vulnerable numpy 2.4.x." >&2
+  exit 1
+fi
+
+if python3 -c 'import sys, tomllib; pkgs = tomllib.load(open("uv.lock", "rb")).get("package", []); sys.exit(0 if any(p.get("name") == "numpy" and str(p.get("version", "")).startswith("2.4.") for p in pkgs) else 1)'; then
+  echo "ERROR: uv.lock contains vulnerable numpy 2.4.x." >&2
+  exit 1
+fi
+
 if ! grep -Fq 'package-ecosystem: "uv"' .github/dependabot.yml || ! grep -Fq 'package-ecosystem: "github-actions"' .github/dependabot.yml; then
   echo "ERROR: .github/dependabot.yml missing required uv or github-actions ecosystems." >&2
   exit 1

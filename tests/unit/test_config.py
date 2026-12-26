@@ -1,10 +1,16 @@
+import json
 import os
 import stat
+import sys
+import tomllib
 from pathlib import Path
 
+import numpy as np
+import onnxruntime as ort
 import pytest
+from tests.conftest import make_synthetic_head_spec
 
-from zkml_emotion.config import Settings
+from zkml_emotion.config import Settings, _parse_leading_triplet, verify_runtime_compatibility
 from zkml_emotion.domain.exceptions import ConfigurationError
 from zkml_emotion.io_safe import (
     resolve_contained_dir,
@@ -12,6 +18,9 @@ from zkml_emotion.io_safe import (
     write_bytes_artifact,
     write_text_artifact,
 )
+from zkml_emotion.ml.head import forward_head
+from zkml_emotion.ml.onnx_exporter import export_head_to_onnx
+from zkml_emotion.privacy.fhe_tenseal import FHEClientKeyring, FHEPublicEvaluator
 
 
 def test_production_requires_strong_secret_key(tmp_path: Path) -> None:
@@ -68,3 +77,77 @@ def test_io_safe_private_mode_fallback_without_fchmod(
     assert target.read_bytes() == b"win-data"
     if os.name != "nt":
         assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+
+def test_python_and_numpy_abi_compatibility_across_backends(tmp_path: Path) -> None:
+    py_ver, np_ver = verify_runtime_compatibility()
+    assert py_ver >= (3, 12, 0)
+    assert np_ver >= (2, 5, 5)
+
+    repo_root = Path(__file__).resolve().parents[2]
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    project = pyproject["project"]
+    assert project["requires-python"] == ">=3.12,<3.14"
+    assert any(dep.startswith("numpy>=2.5.5") for dep in project["dependencies"])
+    extras = project["optional-dependencies"]
+    assert {"fhe", "zkp", "transformers", "all"} <= set(extras)
+    assert "zkml-emotion[fhe,zkp,transformers]" in extras["all"]
+
+    lock_data = tomllib.loads((repo_root / "uv.lock").read_text(encoding="utf-8"))
+    numpy_pkgs = [p for p in lock_data.get("package", []) if p.get("name") == "numpy"]
+    assert numpy_pkgs and all(
+        _parse_leading_triplet(str(pkg["version"])) >= (2, 5, 5) for pkg in numpy_pkgs
+    )
+
+    spec = make_synthetic_head_spec(tmp_path)
+    rng = np.random.default_rng(seed=7)
+    features = np.ascontiguousarray(
+        rng.normal(0.0, 0.25, size=(2, spec.input_dim)),
+        dtype=np.float32,
+    )
+
+    # (a) Polynomial head evaluation
+    logits = forward_head(spec, features)
+    assert logits.shape == (2, spec.output_dim)
+    assert logits.dtype == np.float32
+    assert np.all(np.isfinite(logits))
+
+    # (b) Fixed-shape ONNX export and ORT InferenceSession parity
+    exported = export_head_to_onnx(spec, tmp_path / "abi_head.onnx")
+    assert exported.max_abs_diff < 1e-5
+    session = ort.InferenceSession(str(exported.onnx_path), providers=["CPUExecutionProvider"])
+    ort_out = session.run([exported.output_name], {exported.input_name: features[:1]})[0]
+    assert np.allclose(ort_out, logits[:1], atol=1e-5)
+
+    # (c) TenSEAL CKKS FHE float64 encryption -> public polyval evaluation -> decryption
+    keyring = FHEClientKeyring.generate(spec.architecture)
+    enc_features = keyring.encrypt_features(np.ascontiguousarray(features[:1], dtype=np.float64))
+    enc_logits = FHEPublicEvaluator().evaluate_encrypted(
+        keyring.public_context_bytes(),
+        enc_features,
+        spec,
+    )
+    dec_logits = keyring.decrypt_predictions(enc_logits, spec.output_dim)
+    assert np.allclose(dec_logits, logits[:1], atol=1e-3)
+
+    # (d) Pure-Python float JSON serialization for EZKL input_data
+    ezkl_payload = {"input_data": [[float(v) for v in features[0]]]}
+    round_trip = json.loads(json.dumps(ezkl_payload))
+    assert isinstance(round_trip["input_data"][0][0], float)
+    assert len(round_trip["input_data"][0]) == spec.input_dim
+
+
+def test_verify_runtime_compatibility_rejects_unsupported_versions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert _parse_leading_triplet("2.5.5rc1") == (2, 5, 5)
+    assert _parse_leading_triplet("2.5") == (2, 5, 0)
+
+    monkeypatch.setattr(sys, "version_info", (3, 11, 9, "final", 0))
+    with pytest.raises(RuntimeError, match="Unsupported Python runtime"):
+        verify_runtime_compatibility()
+
+    monkeypatch.undo()
+    monkeypatch.setattr(np, "__version__", "2.4.6+cpu")
+    with pytest.raises(RuntimeError, match="Unsupported NumPy version"):
+        verify_runtime_compatibility()

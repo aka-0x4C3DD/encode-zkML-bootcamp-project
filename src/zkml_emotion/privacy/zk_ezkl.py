@@ -8,7 +8,7 @@ import json
 import multiprocessing
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -403,8 +403,9 @@ def _verify_artifact_digests(artifact_dir: Path, digests: dict[str, str]) -> dic
     return verified
 
 
-def _ezkl_prove_worker(paths: _EZKLJobPaths) -> None:
+def _ezkl_prove_worker(raw_paths: dict[str, str] | _EZKLJobPaths) -> None:
     """Run EZKL witness generation, proving, and verification in an isolated child process."""
+    paths = _EZKLJobPaths(**raw_paths) if isinstance(raw_paths, dict) else raw_paths
     _run_ezkl(
         ezkl.gen_witness,
         paths.input_path,
@@ -446,14 +447,14 @@ def _run_prove_subprocess(
     timeout_sec: float,
     job_paths: _EZKLJobPaths,
     *,
-    worker_fn: Callable[[_EZKLJobPaths], None],
+    worker_fn: Callable[[dict[str, str]], None] | Callable[[_EZKLJobPaths], None],
     sample_idx: int,
 ) -> None:
     """Execute worker_fn in a killable spawn process terminated on timeout or error."""
     if timeout_sec <= 0:
         raise PrivacyBackendError("EZKL proving exceeded per-job timeout budget.")
     ctx = multiprocessing.get_context("spawn")
-    proc = ctx.Process(target=worker_fn, args=(job_paths,))
+    proc = ctx.Process(target=worker_fn, args=(asdict(job_paths),))
     try:
         try:
             proc.start()
