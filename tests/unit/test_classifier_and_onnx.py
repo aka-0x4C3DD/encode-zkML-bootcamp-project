@@ -1,4 +1,10 @@
+from __future__ import annotations
+
+import contextlib
+import sys
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -7,12 +13,16 @@ from tests.conftest import make_synthetic_head_spec
 from zkml_emotion.domain.exceptions import ModelLoadError
 from zkml_emotion.domain.models import EMOTION_LABELS, ClassificationHeadSpec, PostRecord
 from zkml_emotion.ml.classifier import (
+    _POTION_ALLOW_PATTERNS,
     DEFAULT_HEAD_MANIFEST,
     DEFAULT_HEAD_NPZ,
+    PotionEmotionClassifier,
+    TransformerEmotionClassifier,
     _twitter_to_canonical_projection,
     aggregate_predictions,
+    create_classifier,
 )
-from zkml_emotion.ml.head import forward_head, load_head_spec_from_npz
+from zkml_emotion.ml.head import compute_head_fingerprint, forward_head, load_head_spec_from_npz
 from zkml_emotion.ml.onnx_exporter import export_head_to_onnx, verify_head_onnx
 
 
@@ -171,3 +181,236 @@ def test_potion_classifier_with_mocked_encoder_and_factories(
     scrubbed = redact_text("https://user:superpass@example.org Authorization: Bearer tok123")
     assert "superpass" not in scrubbed
     assert "tok123" not in scrubbed
+
+
+class _FakeBatchEncoding(dict):  # type: ignore[type-arg]
+    def to(self, _device: object) -> _FakeBatchEncoding:
+        return self
+
+
+class _FakeTensor:
+    def __init__(self, arr: np.ndarray) -> None:
+        self._arr = np.asarray(arr, dtype=np.float32)
+
+    def detach(self) -> _FakeTensor:
+        return self
+
+    def cpu(self) -> _FakeTensor:
+        return self
+
+    def numpy(self) -> np.ndarray:
+        return self._arr
+
+    def __getitem__(self, item: object) -> _FakeTensor:
+        return _FakeTensor(self._arr[item])
+
+
+class _FakeLinear:
+    def __init__(self, weight: np.ndarray, bias: np.ndarray) -> None:
+        self.weight = _FakeTensor(weight)
+        self.bias = _FakeTensor(bias)
+
+    def __call__(self, x: _FakeTensor) -> _FakeTensor:
+        return _FakeTensor(x._arr @ self.weight._arr.T + self.bias._arr)
+
+
+def _install_fake_transformer_modules(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    num_labels: int,
+    valid_head: bool = True,
+) -> dict[str, Any]:
+    """Install deterministic fake torch/transformers modules and record load kwargs."""
+    hidden_dim = 768
+    rng = np.random.default_rng(seed=99 + num_labels)
+    dense_w = rng.normal(0.0, 0.05, size=(hidden_dim, hidden_dim)).astype(np.float32)
+    dense_b = rng.normal(0.0, 0.02, size=(hidden_dim,)).astype(np.float32)
+    out_w = rng.normal(0.0, 0.05, size=(num_labels, hidden_dim)).astype(np.float32)
+    out_b = rng.normal(0.0, 0.05, size=(num_labels,)).astype(np.float32)
+    records: dict[str, Any] = {
+        "tokenizer_calls": [],
+        "model_calls": [],
+        "dense_w": dense_w,
+        "dense_b": dense_b,
+        "out_w": out_w,
+        "out_b": out_b,
+    }
+
+    def fake_roberta(input_ids: list[list[int]] | None = None, **_kw: object) -> SimpleNamespace:
+        batch = len(input_ids or [])
+        cls_vectors = np.stack(
+            [np.linspace(0.1, 1.0, hidden_dim, dtype=np.float32) + idx for idx in range(batch)]
+        )
+        return SimpleNamespace(last_hidden_state=_FakeTensor(cls_vectors[:, None, :]))
+
+    classifier_head = (
+        SimpleNamespace(dense=_FakeLinear(dense_w, dense_b), out_proj=_FakeLinear(out_w, out_b))
+        if valid_head
+        else SimpleNamespace()
+    )
+    fake_model = SimpleNamespace(
+        to=lambda _dev: None,
+        eval=lambda: None,
+        roberta=fake_roberta,
+        classifier=classifier_head,
+    )
+
+    def fake_tokenizer(texts: list[str], **_kw: object) -> _FakeBatchEncoding:
+        return _FakeBatchEncoding({"input_ids": [[1, 2, 3] for _ in texts]})
+
+    def load_tokenizer(model_id: str, **kwargs: object) -> object:
+        records["tokenizer_calls"].append((model_id, kwargs))
+        return fake_tokenizer
+
+    def load_model(model_id: str, **kwargs: object) -> object:
+        records["model_calls"].append((model_id, kwargs))
+        return fake_model
+
+    fake_torch = SimpleNamespace(
+        device=lambda name: name,
+        no_grad=contextlib.nullcontext,
+        tanh=lambda tensor: _FakeTensor(np.tanh(tensor._arr)),
+    )
+    fake_transformers = SimpleNamespace(
+        AutoTokenizer=SimpleNamespace(from_pretrained=load_tokenizer),
+        AutoModelForSequenceClassification=SimpleNamespace(from_pretrained=load_model),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+    return records
+
+
+def test_potion_classifier_passes_pinned_revision_and_safetensors_allowlist(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zkml_emotion.config import Settings
+    from zkml_emotion.ml import classifier as clf_mod
+
+    seen_downloads: list[dict[str, Any]] = []
+
+    def fake_snapshot_download(**kwargs: Any) -> str:
+        seen_downloads.append(kwargs)
+        return str(tmp_path)
+
+    monkeypatch.setattr(clf_mod, "snapshot_download", fake_snapshot_download)
+    monkeypatch.setattr(
+        clf_mod,
+        "StaticModel",
+        SimpleNamespace(from_pretrained=lambda *_a, **_k: object()),
+    )
+
+    cfg = Settings(env="testing", base_dir=tmp_path, runtime_dir=tmp_path / "rt")
+    clf = PotionEmotionClassifier(model_id=cfg.potion_model_id, revision=cfg.potion_revision)
+    assert clf.profile_name == "potion_8m"
+    assert len(seen_downloads) == 1
+    call = seen_downloads[0]
+    assert len(call["revision"]) == 40
+    assert call["revision"] == cfg.potion_revision
+    assert call["allow_patterns"] == _POTION_ALLOW_PATTERNS
+    assert not any(pat.endswith((".bin", ".pkl", ".pt")) for pat in call["allow_patterns"])
+
+
+def test_transformer_classifier_hartmann_and_trust_remote_code_false(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zkml_emotion.config import Settings
+
+    records = _install_fake_transformer_modules(monkeypatch, num_labels=7)
+    cfg = Settings(
+        env="testing",
+        base_dir=tmp_path,
+        runtime_dir=tmp_path / "rt",
+        classifier_profile="distilroberta_hartmann",
+    )
+    clf = create_classifier(cfg)
+    assert isinstance(clf, TransformerEmotionClassifier)
+    assert clf.profile_name == "distilroberta_hartmann"
+
+    assert records["tokenizer_calls"][0][1] == {
+        "revision": cfg.hartmann_revision,
+        "trust_remote_code": False,
+    }
+    assert records["model_calls"][0][1] == {
+        "revision": cfg.hartmann_revision,
+        "trust_remote_code": False,
+    }
+    assert len(cfg.hartmann_revision) == 40
+
+    assert clf.encode([]).shape == (0, 768)
+    assert clf.extract_features([]).shape == (0, 768)
+
+    texts = ["happy release", "nervous audit"]
+    embs = clf.encode(texts)
+    assert embs.shape == (2, 768)
+    assert np.allclose(np.linalg.norm(embs, axis=1), 1.0, atol=1e-5)
+
+    feats = clf.extract_features(texts)
+    assert feats.shape == (2, 768)
+    spec = clf.head_spec()
+    assert spec.architecture == "linear"
+    logits = forward_head(spec, feats)
+    expected = feats @ records["out_w"].T + records["out_b"]
+    assert np.allclose(logits, expected, atol=1e-5)
+    agg = clf.aggregate_from_logits([PostRecord(text=t) for t in texts], logits)
+    assert agg.overall_emotion in EMOTION_LABELS
+
+
+def test_transformer_classifier_twitter_roberta_projection_and_fingerprint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zkml_emotion.config import Settings
+
+    records = _install_fake_transformer_modules(monkeypatch, num_labels=11)
+    cfg = Settings(
+        env="testing",
+        base_dir=tmp_path,
+        runtime_dir=tmp_path / "rt",
+        classifier_profile="twitter_roberta",
+    )
+    clf = create_classifier(cfg)
+    assert isinstance(clf, TransformerEmotionClassifier)
+    assert clf.profile_name == "twitter_roberta"
+    assert records["tokenizer_calls"][0][1]["trust_remote_code"] is False
+    assert records["model_calls"][0][1]["revision"] == cfg.twitter_revision
+    assert len(cfg.twitter_revision) == 40
+
+    spec = clf.head_spec()
+    proj = _twitter_to_canonical_projection()
+    expected_w = (proj @ records["out_w"]).astype(np.float32)
+    expected_b = (proj @ records["out_b"]).astype(np.float32)
+    expected_b[EMOTION_LABELS.index("neutral")] += 0.85
+
+    assert spec.architecture == "linear"
+    assert spec.output_dim == 7
+    assert np.allclose(spec.w1, expected_w, atol=1e-6)
+    assert np.allclose(spec.b1, expected_b, atol=1e-6)
+
+    base = ClassificationHeadSpec(
+        architecture="linear",
+        input_dim=spec.input_dim,
+        output_dim=7,
+        labels=EMOTION_LABELS,
+        w1=expected_w,
+        b1=expected_b,
+        manifest_sha256=f"{cfg.twitter_model_id}@{cfg.twitter_revision}",
+        profile_name="twitter_roberta",
+    )
+    assert spec.manifest_sha256 == compute_head_fingerprint(base)
+
+
+def test_transformer_classifier_rejects_invalid_profile_and_malformed_head(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(ModelLoadError, match="Unsupported transformer profile"):
+        TransformerEmotionClassifier("invalid_profile", "org/model", "a" * 40)  # type: ignore[arg-type]
+
+    _install_fake_transformer_modules(monkeypatch, num_labels=7, valid_head=False)
+    with pytest.raises(ModelLoadError, match="Failed to load transformer model"):
+        TransformerEmotionClassifier("distilroberta_hartmann", "org/model", "a" * 40)
+
+    monkeypatch.setitem(sys.modules, "transformers", None)
+    with pytest.raises(ModelLoadError, match="optional dependency extra"):
+        TransformerEmotionClassifier("distilroberta_hartmann", "org/model", "a" * 40)
