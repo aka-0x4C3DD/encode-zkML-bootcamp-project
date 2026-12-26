@@ -76,16 +76,6 @@ match.rules = [
 match.file_patterns = ["tests/**"]
 set.ignored = true
 
-# Allow constant-literal `node --check` syntax verification in frontend security test only
-# while keeping B404/B603 active everywhere else and B602 (shell=True) active everywhere.
-[[triage]]
-match.rules = [
-  "bandit:B404",
-  "bandit:B603",
-]
-match.file_patterns = ["tests/unit/test_web_frontend_security.py"]
-set.ignored = true
-
 [[plugin]]
 name = "bandit"
 version = "1.9.4"

@@ -1,6 +1,4 @@
 import re
-import shutil
-import subprocess
 import time
 from pathlib import Path
 
@@ -26,19 +24,6 @@ def _extract_csrf_token(html: str) -> str:
     match = re.search(r'<meta name="csrf-token" content="([^"]+)"', html)
     assert match is not None, "CSRF meta token missing from index.html"
     return match.group(1)
-
-
-def test_app_js_passes_node_syntax_check() -> None:
-    node_bin = shutil.which("node")
-    assert node_bin is not None, "node binary is required to syntax-check app.js"
-    proc = subprocess.run(
-        ["/usr/bin/env", "node", "--check", "src/zkml_emotion/web/static/js/app.js"],
-        cwd=Path(__file__).resolve().parents[2],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr
 
 
 def test_app_js_fetch_uses_constant_literal_paths_only() -> None:

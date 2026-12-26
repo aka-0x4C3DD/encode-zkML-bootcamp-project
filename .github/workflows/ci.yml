@@ -33,6 +33,9 @@ jobs:
       - name: Verify upstream & SSOT parity
         run: ./scripts/check-upstream-drift.sh --offline
 
+      - name: Verify frontend JavaScript syntax
+        run: node --check src/zkml_emotion/web/static/js/app.js
+
       - name: Run Ruff lint checks
         run: .venv/bin/ruff check src tests scripts run_web_app.py
 
