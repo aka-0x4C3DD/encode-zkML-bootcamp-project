@@ -2,8 +2,8 @@
 
 .hero-section {
     padding: 48px 0;
-    background: linear-gradient(135deg, #274472, #41729f);
-    color: #ffffff;
+    background: linear-gradient(135deg, rgb(39 68 114), rgb(65 114 159));
+    color: rgb(255 255 255);
     margin-bottom: 24px;
 }
 
@@ -17,15 +17,15 @@
 .post-sample {
     max-height: 320px;
     overflow-y: auto;
-    border: 1px solid #dee2e6;
+    border: 1px solid rgb(222 226 230);
     border-radius: 8px;
 }
 
 .footer {
     padding: 20px 0;
-    background-color: #f8f9fa;
+    background-color: rgb(248 249 250);
     text-align: center;
-    border-top: 1px solid #dee2e6;
+    border-top: 1px solid rgb(222 226 230);
 }
 
 .loader {

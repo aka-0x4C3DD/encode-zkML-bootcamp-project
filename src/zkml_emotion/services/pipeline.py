@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -16,7 +16,11 @@ from zkml_emotion.domain.models import (
     EMOTION_LABELS,
     AnalysisResult,
     BackendReadiness,
+    ClassificationHeadSpec,
+    PostRecord,
+    PrivacyExecutionResult,
     PrivacyMode,
+    QueryPlan,
 )
 from zkml_emotion.ingestion.bluesky import BlueskyClient, PostFetcher
 from zkml_emotion.ingestion.query_builder import BlueskyQueryBuilder, QueryBuilder
@@ -129,6 +133,51 @@ class AnalysisService:
             head_spec=self._classifier.head_spec(),
         )
 
+    def _empty_analysis_result(
+        self,
+        query_plan: QueryPlan,
+        mode: PrivacyMode,
+        head_spec: ClassificationHeadSpec,
+    ) -> AnalysisResult:
+        """Build an empty AnalysisResult when no Bluesky posts match."""
+        empty_counts = {label: 0 for label in EMOTION_LABELS}
+        return AnalysisResult(
+            question=query_plan.original_question,
+            query_plan=query_plan,
+            post_count=0,
+            fetched_count=0,
+            overall_emotion="neutral",
+            emotion_counts=empty_counts,
+            emotion_scores={label: 0.0 for label in EMOTION_LABELS},
+            colors=[EMOTION_COLORS[label] for label in empty_counts],
+            emotions_data=[],
+            sample_posts=[],
+            privacy={
+                "mode": mode,
+                "verified": False,
+                "is_mock": mode == "mock_zk",
+                "privacy_boundary": "none",
+            },
+            classifier_profile=self._classifier.profile_name,
+            head_architecture=head_spec.architecture,
+        )
+
+    def _run_privacy_stage(
+        self,
+        ranked: Sequence[PostRecord],
+        mode: PrivacyMode,
+        head_spec: ClassificationHeadSpec,
+    ) -> PrivacyExecutionResult:
+        """Extract features and run the configured privacy backend inside an isolated dir."""
+        features = self._classifier.extract_features([post.text for post in ranked])
+        backend = self.get_backend(mode)
+        artifact_dir = self.resolve_artifact_dir(mode)
+        with tempfile.TemporaryDirectory(prefix="zkml_job_") as tmp_dir:
+            privacy_res = backend.execute(features, head_spec, artifact_dir, Path(tmp_dir))
+        if privacy_res.mode == "zkp" and not privacy_res.verified:
+            raise PrivacyBackendError("Zero-knowledge proof verification failed.")
+        return privacy_res
+
     def analyze_question(
         self,
         question: str,
@@ -154,30 +203,8 @@ class AnalysisService:
             credentials=credentials,
         )
         head_spec = self._classifier.head_spec()
-
         if not candidates:
-            empty_counts = {label: 0 for label in EMOTION_LABELS}
-            empty_scores = {label: 0.0 for label in EMOTION_LABELS}
-            return AnalysisResult(
-                question=query_plan.original_question,
-                query_plan=query_plan,
-                post_count=0,
-                fetched_count=0,
-                overall_emotion="neutral",
-                emotion_counts=empty_counts,
-                emotion_scores=empty_scores,
-                colors=[EMOTION_COLORS[label] for label in empty_counts],
-                emotions_data=[],
-                sample_posts=[],
-                privacy={
-                    "mode": mode,
-                    "verified": False,
-                    "is_mock": mode == "mock_zk",
-                    "privacy_boundary": "none",
-                },
-                classifier_profile=self._classifier.profile_name,
-                head_architecture=head_spec.architecture,
-            )
+            return self._empty_analysis_result(query_plan, mode, head_spec)
 
         _notify(progress_cb, 55, "Reranking posts by semantic relevance")
         ranked = self._reranker.rerank(
@@ -190,15 +217,7 @@ class AnalysisService:
             ranked = ranked[: self._settings.max_zkp_posts]
 
         _notify(progress_cb, 70, f"Extracting features and executing {mode} backend")
-        features = self._classifier.extract_features([post.text for post in ranked])
-        backend = self.get_backend(mode)
-        artifact_dir = self.resolve_artifact_dir(mode)
-
-        with tempfile.TemporaryDirectory(prefix="zkml_job_") as tmp_dir:
-            privacy_res = backend.execute(features, head_spec, artifact_dir, Path(tmp_dir))
-
-        if privacy_res.mode == "zkp" and not privacy_res.verified:
-            raise PrivacyBackendError("Zero-knowledge proof verification failed.")
+        privacy_res = self._run_privacy_stage(ranked, mode, head_spec)
 
         _notify(progress_cb, 90, "Aggregating verified predictions")
         agg = self._classifier.aggregate_from_logits(ranked, privacy_res.logits)

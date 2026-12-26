@@ -9,9 +9,7 @@ from zkml_emotion.domain.exceptions import ValidationError
 from zkml_emotion.domain.models import QueryPlan
 
 _QUOTED_PHRASE_RE = re.compile(r'"([^"]{2,80})"')
-_TOKEN_RE = re.compile(
-    r"(?:[#@$][A-Za-z0-9_.-]+|[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*)"
-)
+_TOKEN_RE = re.compile(r"(?:[#@$][A-Za-z0-9_.-]+|[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*)")
 _WORD_BOUNDARY_TECH_RE = re.compile(
     r"\b(?:ai|ml|zk|fhe|ui|ux|vr|ar|llm|nlp|eth|btc|sol|gpu|api|sdk|tee|mpc)\b",
     re.IGNORECASE,

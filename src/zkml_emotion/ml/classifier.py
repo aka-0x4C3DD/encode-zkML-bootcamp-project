@@ -77,6 +77,26 @@ class EmotionClassifier(Protocol):
         """Convert (N, 7) logits into canonical emotion counts, scores, and breakdowns."""
 
 
+def _build_post_breakdown(
+    idx: int,
+    post: PostRecord,
+    row: np.ndarray,
+    labels: tuple[str, ...],
+) -> tuple[str, dict[str, float], PostEmotionBreakdown]:
+    """Convert one logit probability row into canonical scores and breakdown."""
+    row_scores = {label: float(row[col]) for col, label in enumerate(labels)}
+    canonical_scores = {label: row_scores.get(label, 0.0) for label in EMOTION_LABELS}
+    dominant = max(EMOTION_LABELS, key=lambda name: canonical_scores[name])
+    breakdown = PostEmotionBreakdown(
+        post_index=idx,
+        dominant_emotion=dominant,
+        dominant_score=round(canonical_scores[dominant], 6),
+        emotions={k: round(v, 6) for k, v in canonical_scores.items()},
+        similarity_score=post.similarity_score,
+    )
+    return dominant, canonical_scores, breakdown
+
+
 def aggregate_predictions(
     posts: Sequence[PostRecord],
     logits: np.ndarray,
@@ -85,11 +105,10 @@ def aggregate_predictions(
     """Aggregate (N, 7) logits into deterministic emotion distributions without index bugs."""
     if len(posts) == 0:
         empty_counts = {label: 0 for label in EMOTION_LABELS}
-        empty_scores = {label: 0.0 for label in EMOTION_LABELS}
         return AggregatePredictions(
             overall_emotion="neutral",
             emotion_counts=empty_counts,
-            emotion_scores=empty_scores,
+            emotion_scores={label: 0.0 for label in EMOTION_LABELS},
             colors=[EMOTION_COLORS[label] for label in empty_counts],
             emotions_data=[],
         )
@@ -105,28 +124,15 @@ def aggregate_predictions(
     breakdowns: list[PostEmotionBreakdown] = []
 
     for idx, (post, row) in enumerate(zip(posts, probs, strict=True)):
-        row_scores = {label: float(row[col]) for col, label in enumerate(labels)}
-        canonical_scores = {label: row_scores.get(label, 0.0) for label in EMOTION_LABELS}
-        dominant = max(EMOTION_LABELS, key=lambda name: canonical_scores[name])
+        dominant, canonical_scores, breakdown = _build_post_breakdown(idx, post, row, labels)
         counts[dominant] += 1
         for label in EMOTION_LABELS:
             totals[label] += canonical_scores[label]
-        breakdowns.append(
-            PostEmotionBreakdown(
-                post_index=idx,
-                dominant_emotion=dominant,
-                dominant_score=round(canonical_scores[dominant], 6),
-                emotions={k: round(v, 6) for k, v in canonical_scores.items()},
-                similarity_score=post.similarity_score,
-            )
-        )
+        breakdowns.append(breakdown)
 
     post_total = float(len(posts))
     mean_scores = {label: round(totals[label] / post_total, 6) for label in EMOTION_LABELS}
-    overall = max(
-        EMOTION_LABELS,
-        key=lambda label: (counts[label], mean_scores[label]),
-    )
+    overall = max(EMOTION_LABELS, key=lambda label: (counts[label], mean_scores[label]))
     return AggregatePredictions(
         overall_emotion=overall,
         emotion_counts=counts,

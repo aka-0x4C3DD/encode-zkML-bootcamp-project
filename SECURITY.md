@@ -3,7 +3,7 @@
 ## Supported Versions
 
 | Version | Release / Tags | Supported |
-|---|---|---|
+| --- | --- | --- |
 | `1.0.x` | Current consolidated release (`main`, [`pyproject.toml`](pyproject.toml)) | Yes |
 | `< 1.0.0` | Bootcamp snapshots (`archive/fhe-bootcamp`, `archive/ezkl-mock-bootcamp`) | No |
 

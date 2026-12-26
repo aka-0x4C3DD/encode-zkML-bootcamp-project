@@ -117,9 +117,7 @@ def _parse_numpy_version(version_str: str) -> tuple[int, int, int]:
     except InvalidVersion as exc:
         raise RuntimeError(f"Invalid NumPy version {version_str!r}.") from exc
     if parsed < Version("2.5.5"):
-        raise RuntimeError(
-            f"Unsupported NumPy version {version_str!r}; requires NumPy >= 2.5.5."
-        )
+        raise RuntimeError(f"Unsupported NumPy version {version_str!r}; requires NumPy >= 2.5.5.")
     return (parsed.major, parsed.minor, parsed.micro)
 
 
@@ -127,9 +125,7 @@ def verify_runtime_compatibility() -> tuple[tuple[int, int, int], tuple[int, int
     """Verify supported Python (>=3.12) and NumPy (>=2.5.5) runtime versions."""
     py_ver = (int(sys.version_info[0]), int(sys.version_info[1]), int(sys.version_info[2]))
     if py_ver < (3, 12, 0):
-        raise RuntimeError(
-            f"Unsupported Python runtime {py_ver}; requires Python >= (3, 12, 0)."
-        )
+        raise RuntimeError(f"Unsupported Python runtime {py_ver}; requires Python >= (3, 12, 0).")
     import numpy as np
 
     np_ver = _parse_numpy_version(str(np.__version__))

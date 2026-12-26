@@ -32,11 +32,7 @@ def test_src_contains_no_pickle_imports() -> None:
 
 def test_evaluator_has_zero_decrypt_calls() -> None:
     fhe_path = (
-        Path(__file__).resolve().parents[2]
-        / "src"
-        / "zkml_emotion"
-        / "privacy"
-        / "fhe_tenseal.py"
+        Path(__file__).resolve().parents[2] / "src" / "zkml_emotion" / "privacy" / "fhe_tenseal.py"
     )
     tree = ast.parse(fhe_path.read_text(encoding="utf-8"))
     eval_cls = next(

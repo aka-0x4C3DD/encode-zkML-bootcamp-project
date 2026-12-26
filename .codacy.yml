@@ -28,12 +28,12 @@ engines:
     enabled: true
     exclude_paths:
       - "tests/**"
-metric:
-  exclude_paths:
-    - "tests/**"
-duplication:
-  exclude_paths:
-    - "tests/**"
+  metric:
+    exclude_paths:
+      - "tests/**"
+  duplication:
+    exclude_paths:
+      - "tests/**"
 exclude_paths:
   - "runtime_artifacts/**"
   - ".venv/**"

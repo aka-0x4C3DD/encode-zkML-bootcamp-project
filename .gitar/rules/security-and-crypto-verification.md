@@ -6,9 +6,10 @@ when: "PRs modifying src/zkml_emotion/privacy/**, src/zkml_emotion/web/**, src/z
 actions: "Verify every cryptographic, web, path-containment, and CI invariant below and flag missing negative security tests or SHA-pinning regressions."
 ---
 
-# Security, Cryptographic Boundary & CI Verification
+## Security, Cryptographic Boundary & CI Verification
 
 When any listed path is changed:
+
 - Confirm `FHEPublicEvaluator` in `src/zkml_emotion/privacy/fhe_tenseal.py` enforces non-private CKKS contexts (`assert not eval_ctx.is_private()` / `if eval_ctx.is_private()` rejection), makes zero `.decrypt()` calls, and never imports or uses `pickle`.
 - Confirm `EZKLBackend` in `src/zkml_emotion/privacy/zk_ezkl.py` pins SHA-256 digests for `vk.key`, `pk.key`, `settings.json`, `circuit.ezkl`, `head_model.onnx`, and `kzg.srs`, enforces bounded sample caps, and verifies proofs via `ezkl.verify()`.
 - Confirm Flask app setup in `src/zkml_emotion/web/__init__.py` enforces `CSRFProtect`, strict CSP, and production secret checks, and `src/zkml_emotion/web/static/js/app.js` uses `.textContent`-only DOM rendering without `innerHTML`.

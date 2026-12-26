@@ -72,6 +72,55 @@ class EZKLBackend:
         self._timeout_sec = timeout_sec
         self._prove_worker = prove_worker or _ezkl_prove_worker
 
+    def _compile_ezkl_artifacts(
+        self,
+        head_spec: ClassificationHeadSpec,
+        artifact_dir: Path,
+    ) -> dict[str, Path]:
+        """Export ONNX head, calibrate settings, compile Halo2 circuit, and fetch SRS/keys."""
+        paths = {
+            "onnx": resolve_contained_path(artifact_dir, _ONNX_NAME),
+            "settings": resolve_contained_path(artifact_dir, _SETTINGS_NAME),
+            "circuit": resolve_contained_path(artifact_dir, _CIRCUIT_NAME),
+            "vk": resolve_contained_path(artifact_dir, _VK_NAME),
+            "pk": resolve_contained_path(artifact_dir, _PK_NAME),
+            "srs": resolve_contained_path(artifact_dir, _SRS_NAME),
+            "cal": resolve_contained_path(artifact_dir, _CALIBRATION_NAME),
+        }
+        try:
+            export_head_to_onnx(head_spec, paths["onnx"])
+            cal_sample = _build_calibration_sample(head_spec.input_dim)
+            write_json_artifact(
+                artifact_dir,
+                _CALIBRATION_NAME,
+                {"input_data": cal_sample.tolist()},
+            )
+            _run_ezkl(ezkl.gen_settings, str(paths["onnx"]), str(paths["settings"]))
+            _run_ezkl(
+                ezkl.calibrate_settings,
+                str(paths["cal"]),
+                str(paths["onnx"]),
+                str(paths["settings"]),
+                "resources",
+            )
+            _run_ezkl(
+                ezkl.compile_circuit,
+                str(paths["onnx"]),
+                str(paths["circuit"]),
+                str(paths["settings"]),
+            )
+            _run_ezkl(ezkl.get_srs, str(paths["settings"]), srs_path=str(paths["srs"]))
+            _run_ezkl(
+                ezkl.setup,
+                str(paths["circuit"]),
+                str(paths["vk"]),
+                str(paths["pk"]),
+                srs_path=str(paths["srs"]),
+            )
+        except Exception as exc:
+            raise PrivacyBackendError("Failed to prepare EZKL proving artifacts.") from exc
+        return paths
+
     def prepare(
         self,
         head_spec: ClassificationHeadSpec,
@@ -80,55 +129,11 @@ class EZKLBackend:
         """Export head ONNX, calibrate, compile Halo2 circuit, and pin all SHA-256 digests."""
         artifact_dir = Path(artifact_dir).resolve()
         artifact_dir.mkdir(parents=True, exist_ok=True)
-
-        onnx_path = resolve_contained_path(artifact_dir, _ONNX_NAME)
-        settings_path = resolve_contained_path(artifact_dir, _SETTINGS_NAME)
-        circuit_path = resolve_contained_path(artifact_dir, _CIRCUIT_NAME)
-        vk_path = resolve_contained_path(artifact_dir, _VK_NAME)
-        pk_path = resolve_contained_path(artifact_dir, _PK_NAME)
-        srs_path = resolve_contained_path(artifact_dir, _SRS_NAME)
-        cal_path = resolve_contained_path(artifact_dir, _CALIBRATION_NAME)
-
-        try:
-            export_head_to_onnx(head_spec, onnx_path)
-            cal_sample = _build_calibration_sample(head_spec.input_dim)
-            write_json_artifact(
-                artifact_dir,
-                _CALIBRATION_NAME,
-                {"input_data": cal_sample.tolist()},
-            )
-            _run_ezkl(ezkl.gen_settings, str(onnx_path), str(settings_path))
-            _run_ezkl(
-                ezkl.calibrate_settings,
-                str(cal_path),
-                str(onnx_path),
-                str(settings_path),
-                "resources",
-            )
-            _run_ezkl(
-                ezkl.compile_circuit,
-                str(onnx_path),
-                str(circuit_path),
-                str(settings_path),
-            )
-            _run_ezkl(ezkl.get_srs, str(settings_path), srs_path=str(srs_path))
-            _run_ezkl(
-                ezkl.setup,
-                str(circuit_path),
-                str(vk_path),
-                str(pk_path),
-                srs_path=str(srs_path),
-            )
-        except Exception as exc:
-            raise PrivacyBackendError("Failed to prepare EZKL proving artifacts.") from exc
+        paths = self._compile_ezkl_artifacts(head_spec, artifact_dir)
 
         digests = {
-            "onnx_sha256": compute_file_sha256(onnx_path),
-            "settings_sha256": compute_file_sha256(settings_path),
-            "circuit_sha256": compute_file_sha256(circuit_path),
-            "vk_sha256": compute_file_sha256(vk_path),
-            "pk_sha256": compute_file_sha256(pk_path),
-            "srs_sha256": compute_file_sha256(srs_path),
+            f"{name}_sha256": compute_file_sha256(paths[name])
+            for name in ("onnx", "settings", "circuit", "vk", "pk", "srs")
         }
         manifest = {
             "backend": self.mode,

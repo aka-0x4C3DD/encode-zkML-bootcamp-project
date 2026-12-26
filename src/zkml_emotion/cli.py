@@ -136,6 +136,55 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _has_cli_action(args: argparse.Namespace) -> bool:
+    """Return True when a subcommand or legacy action flag is selected."""
+    return args.command in ("export-model", "prepare-backend", "analyze") or bool(
+        getattr(args, "export_model", False)
+        or args.prepare_fhe
+        or args.prepare_ezkl
+        or args.question
+    )
+
+
+def _serve_web_app(
+    args: argparse.Namespace, settings: Settings, service: AnalysisService | None
+) -> int:
+    """Start the Flask web interface using the lazy or injected service."""
+    from zkml_emotion.web import create_app
+
+    app = create_app(settings=settings, service=service)
+    app.run(
+        host=args.host or settings.flask_host,
+        port=args.port or settings.flask_port,
+        debug=settings.flask_debug,
+    )
+    return 0
+
+
+def _dispatch_command(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+    settings: Settings,
+    service: AnalysisService | None,
+) -> int:
+    """Route parsed CLI arguments without eagerly loading models for serve/help."""
+    cmd = args.command
+    if cmd == "serve":
+        return _serve_web_app(args, settings, service)
+    if not _has_cli_action(args):
+        parser.print_help()
+        return 0
+
+    svc = service or AnalysisService(settings=settings)
+    if cmd == "export-model" or getattr(args, "export_model", False):
+        exported = svc.export_head_onnx()
+        print(f"Exported ONNX head to {exported.onnx_path} (diff={exported.max_abs_diff:.2e})")
+        return 0
+    if cmd == "prepare-backend" or args.prepare_fhe or args.prepare_ezkl:
+        return _handle_prepare(args, svc)
+    return _handle_analyze(args, svc, svc.settings)
+
+
 def main(
     argv: Sequence[str] | None = None,
     service: AnalysisService | None = None,
@@ -156,38 +205,7 @@ def main(
         )
         return 2
 
-    settings = Settings()
-    cmd = args.command
-
-    if cmd == "serve":
-        from zkml_emotion.web import create_app
-
-        app = create_app(settings=settings, service=service)
-        host = args.host or settings.flask_host
-        port = args.port or settings.flask_port
-        app.run(host=host, port=port, debug=settings.flask_debug)
-        return 0
-
-    if cmd not in ("export-model", "prepare-backend", "analyze") and not (
-        getattr(args, "export_model", False)
-        or args.prepare_fhe
-        or args.prepare_ezkl
-        or args.question
-    ):
-        parser.print_help()
-        return 0
-
-    svc = service or AnalysisService(settings=settings)
-
-    if cmd == "export-model" or getattr(args, "export_model", False):
-        exported = svc.export_head_onnx()
-        print(f"Exported ONNX head to {exported.onnx_path} (diff={exported.max_abs_diff:.2e})")
-        return 0
-
-    if cmd == "prepare-backend" or args.prepare_fhe or args.prepare_ezkl:
-        return _handle_prepare(args, svc)
-
-    return _handle_analyze(args, svc, svc.settings)
+    return _dispatch_command(args, parser, Settings(), service)
 
 
 def _handle_prepare(args: argparse.Namespace, svc: AnalysisService) -> int:

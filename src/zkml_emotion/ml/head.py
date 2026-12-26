@@ -66,9 +66,7 @@ def forward_head(spec: ClassificationHeadSpec, features: np.ndarray) -> np.ndarr
     """Evaluate linear or 2-layer polynomial MLP head on (N, input_dim) features."""
     x = np.asarray(features, dtype=np.float32)
     if x.ndim != 2 or x.shape[1] != spec.input_dim:
-        raise ModelLoadError(
-            f"Expected feature shape (N, {spec.input_dim}), got {x.shape}."
-        )
+        raise ModelLoadError(f"Expected feature shape (N, {spec.input_dim}), got {x.shape}.")
 
     z1 = x @ spec.w1.astype(np.float32).T + spec.b1.astype(np.float32)
     if spec.architecture == "linear":

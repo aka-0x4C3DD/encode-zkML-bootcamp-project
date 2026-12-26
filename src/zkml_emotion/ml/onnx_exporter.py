@@ -31,19 +31,13 @@ class ExportedHeadOnnx:
     max_abs_diff: float
 
 
-def export_head_to_onnx(
+def _build_head_onnx_model(
     spec: ClassificationHeadSpec,
-    onnx_path: Path,
-    opset_version: int = 14,
-) -> ExportedHeadOnnx:
-    """Export ClassificationHeadSpec as fixed [1, input_dim] -> [1, output_dim] ONNX."""
-    onnx_path = resolve_contained_path(onnx_path.parent, onnx_path.name, create_base=True)
-    manifest_name = onnx_path.with_suffix(".onnx.json").name
-    manifest_path = resolve_contained_path(onnx_path.parent, manifest_name, create_base=True)
-
-    input_name = "input_0"
-    output_name = "logits"
-
+    input_name: str,
+    output_name: str,
+    opset_version: int,
+) -> onnx.ModelProto:
+    """Construct and validate a fixed-shape ONNX ModelProto for ClassificationHeadSpec."""
     initializers = [
         numpy_helper.from_array(spec.w1.astype(np.float32).T.copy(), name="w1_t"),
         numpy_helper.from_array(spec.b1.astype(np.float32).copy(), name="b1"),
@@ -96,6 +90,22 @@ def export_head_to_onnx(
     )
     model.ir_version = 8
     onnx.checker.check_model(model)
+    return model
+
+
+def export_head_to_onnx(
+    spec: ClassificationHeadSpec,
+    onnx_path: Path,
+    opset_version: int = 14,
+) -> ExportedHeadOnnx:
+    """Export ClassificationHeadSpec as fixed [1, input_dim] -> [1, output_dim] ONNX."""
+    onnx_path = resolve_contained_path(onnx_path.parent, onnx_path.name, create_base=True)
+    manifest_name = onnx_path.with_suffix(".onnx.json").name
+    manifest_path = resolve_contained_path(onnx_path.parent, manifest_name, create_base=True)
+
+    input_name = "input_0"
+    output_name = "logits"
+    model = _build_head_onnx_model(spec, input_name, output_name, opset_version)
     onnx_path = write_bytes_artifact(onnx_path.parent, onnx_path.name, model.SerializeToString())
 
     max_abs_diff = verify_head_onnx(spec, onnx_path, input_name=input_name, output_name=output_name)
