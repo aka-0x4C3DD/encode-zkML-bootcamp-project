@@ -51,32 +51,26 @@ def write_bytes_artifact(
 ) -> Path:
     """Safely write binary bytes to a single filename strictly inside base_dir."""
     target = resolve_contained_path(base_dir, filename, create_base=True)
-    if mode is not None:
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-        try:
+    open_mode = 0o666 if mode is None else mode
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, open_mode)
+    try:
+        if mode is not None:
             if hasattr(os, "fchmod"):
                 os.fchmod(fd, mode)
             else:
                 os.chmod(target, mode)
-            with os.fdopen(fd, "wb") as handle:
-                fd = -1
-                handle.write(content)
-        finally:
-            if fd != -1:
-                os.close(fd)
-        return target
-
-    with open(target, "wb") as handle:
-        handle.write(content)
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(content)
+    finally:
+        if fd != -1:
+            os.close(fd)
     return target
 
 
 def write_text_artifact(base_dir: Path, filename: str, content: str) -> Path:
     """Safely write text to a single filename strictly contained inside base_dir."""
-    target = resolve_contained_path(base_dir, filename, create_base=True)
-    with open(target, "w", encoding="utf-8") as handle:
-        handle.write(content)
-    return target
+    return write_bytes_artifact(base_dir, filename, content.encode("utf-8"))
 
 
 def write_json_artifact(base_dir: Path, filename: str, payload: dict[str, Any]) -> Path:

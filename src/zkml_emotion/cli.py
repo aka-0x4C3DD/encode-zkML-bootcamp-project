@@ -157,8 +157,27 @@ def main(
         return 2
 
     settings = Settings()
-    svc = service or AnalysisService(settings=settings)
     cmd = args.command
+
+    if cmd == "serve":
+        from zkml_emotion.web import create_app
+
+        app = create_app(settings=settings, service=service)
+        host = args.host or settings.flask_host
+        port = args.port or settings.flask_port
+        app.run(host=host, port=port, debug=settings.flask_debug)
+        return 0
+
+    if cmd not in ("export-model", "prepare-backend", "analyze") and not (
+        getattr(args, "export_model", False)
+        or args.prepare_fhe
+        or args.prepare_ezkl
+        or args.question
+    ):
+        parser.print_help()
+        return 0
+
+    svc = service or AnalysisService(settings=settings)
 
     if cmd == "export-model" or getattr(args, "export_model", False):
         exported = svc.export_head_onnx()
@@ -168,20 +187,7 @@ def main(
     if cmd == "prepare-backend" or args.prepare_fhe or args.prepare_ezkl:
         return _handle_prepare(args, svc)
 
-    if cmd == "analyze" or args.question:
-        return _handle_analyze(args, svc, svc.settings)
-
-    if cmd == "serve":
-        from zkml_emotion.web import create_app
-
-        app = create_app(settings=settings)
-        host = args.host or settings.flask_host
-        port = args.port or settings.flask_port
-        app.run(host=host, port=port, debug=settings.flask_debug)
-        return 0
-
-    parser.print_help()
-    return 0
+    return _handle_analyze(args, svc, svc.settings)
 
 
 def _handle_prepare(args: argparse.Namespace, svc: AnalysisService) -> int:

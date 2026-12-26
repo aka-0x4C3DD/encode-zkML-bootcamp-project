@@ -8,6 +8,7 @@ import json
 import multiprocessing
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -157,11 +158,8 @@ class EZKLBackend:
     ) -> dict[str, str] | None:
         """Load manifest JSON and verify active classifier profile and head fingerprint."""
         manifest_path = resolve_contained_path(artifact_dir, _MANIFEST_NAME, create_base=False)
-        if not manifest_path.is_file():
-            return None
-        try:
-            data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        data = _parse_json_dict(manifest_path)
+        if data is None:
             return None
 
         expected_meta = {
@@ -172,13 +170,11 @@ class EZKLBackend:
             "head_manifest_sha256": head_spec.manifest_sha256,
             "head_fingerprint": compute_head_fingerprint(head_spec),
         }
-        if any(data.get(key) != value for key, value in expected_meta.items()):
-            return None
+        for key, value in expected_meta.items():
+            if data.get(key) != value:
+                return None
 
-        digests = data.get("digests")
-        if not isinstance(digests, dict):
-            return None
-        return {k: v for k, v in digests.items() if isinstance(k, str) and isinstance(v, str)}
+        return _extract_str_digests(data.get("digests"))
 
     def _load_verified_digests(
         self,
@@ -249,11 +245,7 @@ class EZKLBackend:
                 f"Sample count {arr.shape[0]} exceeds EZKL per-job cap {self._max_zkp_posts}."
             )
 
-        settings_path = resolve_contained_path(artifact_dir, _SETTINGS_NAME, create_base=False)
-        circuit_path = resolve_contained_path(artifact_dir, _CIRCUIT_NAME, create_base=False)
         vk_path = resolve_contained_path(artifact_dir, _VK_NAME, create_base=False)
-        pk_path = resolve_contained_path(artifact_dir, _PK_NAME, create_base=False)
-        srs_path = resolve_contained_path(artifact_dir, _SRS_NAME, create_base=False)
 
         verified_logits: list[list[float]] = []
         proof_summaries: list[dict[str, Any]] = []
@@ -266,12 +258,8 @@ class EZKLBackend:
                 row=row,
                 sample_idx=idx,
                 output_dim=head_spec.output_dim,
+                artifact_dir=artifact_dir,
                 job_dir=job_dir,
-                circuit_path=circuit_path,
-                settings_path=settings_path,
-                vk_path=vk_path,
-                pk_path=pk_path,
-                srs_path=srs_path,
                 timeout_sec=remaining,
             )
             verified_logits.append(sample_logits)
@@ -310,43 +298,87 @@ class EZKLBackend:
         row: np.ndarray,
         sample_idx: int,
         output_dim: int,
+        artifact_dir: Path,
         job_dir: Path,
-        circuit_path: Path,
-        settings_path: Path,
-        vk_path: Path,
-        pk_path: Path,
-        srs_path: Path,
         timeout_sec: float | None = None,
     ) -> tuple[list[float], dict[str, Any]]:
-        """Generate witness, Halo2 proof, and verify one feature vector."""
+        """Generate witness, Halo2 proof, and verify one feature vector within budget."""
         sample_dir = resolve_contained_dir(job_dir, f"sample_{sample_idx}")
         witness_path = resolve_contained_path(sample_dir, "witness.json")
         proof_path = resolve_contained_path(sample_dir, "proof.json")
+        witness_path.unlink(missing_ok=True)
+        proof_path.unlink(missing_ok=True)
 
         input_path = write_json_artifact(
             sample_dir,
             "input.json",
             {"input_data": [row.astype(float).tolist()]},
         )
+        job_paths = _EZKLJobPaths(
+            input_path=str(input_path),
+            circuit_path=str(
+                resolve_contained_path(artifact_dir, _CIRCUIT_NAME, create_base=False)
+            ),
+            settings_path=str(
+                resolve_contained_path(artifact_dir, _SETTINGS_NAME, create_base=False)
+            ),
+            witness_path=str(witness_path),
+            vk_path=str(resolve_contained_path(artifact_dir, _VK_NAME, create_base=False)),
+            pk_path=str(resolve_contained_path(artifact_dir, _PK_NAME, create_base=False)),
+            srs_path=str(resolve_contained_path(artifact_dir, _SRS_NAME, create_base=False)),
+            proof_path=str(proof_path),
+        )
         budget = self._timeout_sec if timeout_sec is None else timeout_sec
         _run_prove_subprocess(
             budget,
-            (
-                str(input_path),
-                str(circuit_path),
-                str(witness_path),
-                str(vk_path),
-                str(pk_path),
-                str(srs_path),
-                str(proof_path),
-            ),
+            job_paths,
             worker_fn=self._prove_worker,
             sample_idx=sample_idx,
         )
+        if not proof_path.is_file():
+            raise PrivacyBackendError(
+                f"EZKL prover exited without writing proof.json for sample {sample_idx}."
+            )
 
-        verified = self.verify_proof_file(proof_path, settings_path, vk_path, srs_path)
         logits = _extract_verified_logits(proof_path, output_dim)
-        return logits, {"sample_idx": sample_idx, "verified": verified}
+        return logits, {"sample_idx": sample_idx, "verified": True}
+
+
+@dataclass(frozen=True, slots=True)
+class _EZKLJobPaths:
+    """Serializable path bundle for an isolated EZKL prove+verify subprocess."""
+
+    input_path: str
+    circuit_path: str
+    settings_path: str
+    witness_path: str
+    vk_path: str
+    pk_path: str
+    srs_path: str
+    proof_path: str
+
+
+def _parse_json_dict(path: Path) -> dict[str, Any] | None:
+    """Load a JSON object from path, returning None on I/O or schema errors."""
+    if not path.is_file():
+        return None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def _extract_str_digests(raw: Any) -> dict[str, str] | None:
+    """Extract a validated string-to-string digest dictionary."""
+    if not isinstance(raw, dict):
+        return None
+    digests: dict[str, str] = {}
+    for key, val in raw.items():
+        if not isinstance(key, str) or not isinstance(val, str):
+            return None
+        digests[key] = val
+    return digests
 
 
 def _verify_artifact_digests(artifact_dir: Path, digests: dict[str, str]) -> dict[str, str] | None:
@@ -371,57 +403,73 @@ def _verify_artifact_digests(artifact_dir: Path, digests: dict[str, str]) -> dic
     return verified
 
 
-def _ezkl_prove_worker(
-    input_path: str,
-    circuit_path: str,
-    witness_path: str,
-    vk_path: str,
-    pk_path: str,
-    srs_path: str,
-    proof_path: str,
-) -> None:
-    """Run EZKL witness generation and proving in an isolated child process."""
+def _ezkl_prove_worker(paths: _EZKLJobPaths) -> None:
+    """Run EZKL witness generation, proving, and verification in an isolated child process."""
     _run_ezkl(
         ezkl.gen_witness,
-        input_path,
-        circuit_path,
-        witness_path,
-        vk_path=vk_path,
-        srs_path=srs_path,
+        paths.input_path,
+        paths.circuit_path,
+        paths.witness_path,
+        vk_path=paths.vk_path,
+        srs_path=paths.srs_path,
     )
     _run_ezkl(
         ezkl.prove,
-        witness_path,
-        circuit_path,
-        pk_path,
-        proof_path=proof_path,
-        srs_path=srs_path,
+        paths.witness_path,
+        paths.circuit_path,
+        paths.pk_path,
+        proof_path=paths.proof_path,
+        srs_path=paths.srs_path,
     )
+    ok = _run_ezkl(
+        ezkl.verify,
+        paths.proof_path,
+        paths.settings_path,
+        paths.vk_path,
+        srs_path=paths.srs_path,
+    )
+    if not bool(ok):
+        raise RuntimeError("EZKL proof verification returned false.")
 
 
-def _run_prove_subprocess(
-    timeout_sec: float,
-    args: tuple[str, str, str, str, str, str, str],
-    *,
-    worker_fn: Callable[..., None],
-    sample_idx: int,
-) -> None:
-    """Execute worker_fn in a killable spawn process terminated on timeout."""
-    if timeout_sec <= 0:
-        raise PrivacyBackendError("EZKL proving exceeded per-job timeout budget.")
-    ctx = multiprocessing.get_context("spawn")
-    proc = ctx.Process(target=worker_fn, args=args)
-    proc.start()
-    proc.join(timeout=timeout_sec)
+def _reap_process(proc: Any) -> None:
+    """Terminate and reap an alive child process safely."""
     if proc.is_alive():
         proc.terminate()
         proc.join(timeout=2.0)
         if proc.is_alive():
             proc.kill()
             proc.join()
+
+
+def _run_prove_subprocess(
+    timeout_sec: float,
+    job_paths: _EZKLJobPaths,
+    *,
+    worker_fn: Callable[[_EZKLJobPaths], None],
+    sample_idx: int,
+) -> None:
+    """Execute worker_fn in a killable spawn process terminated on timeout or error."""
+    if timeout_sec <= 0:
         raise PrivacyBackendError("EZKL proving exceeded per-job timeout budget.")
-    if proc.exitcode != 0:
-        raise PrivacyBackendError(f"EZKL proof generation failed on sample {sample_idx}.")
+    ctx = multiprocessing.get_context("spawn")
+    proc = ctx.Process(target=worker_fn, args=(job_paths,))
+    try:
+        try:
+            proc.start()
+            proc.join(timeout=timeout_sec)
+        except Exception as exc:
+            raise PrivacyBackendError(
+                f"EZKL proof generation failed on sample {sample_idx}."
+            ) from exc
+        if proc.is_alive():
+            _reap_process(proc)
+            raise PrivacyBackendError("EZKL proving exceeded per-job timeout budget.")
+        if proc.exitcode != 0:
+            raise PrivacyBackendError(f"EZKL proof generation failed on sample {sample_idx}.")
+    finally:
+        _reap_process(proc)
+        proc.close()
 
 
 def _build_calibration_sample(input_dim: int) -> np.ndarray:

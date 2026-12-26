@@ -248,3 +248,32 @@ def test_cli_export_prepare_analyze_visualize_and_password_block(tmp_path: Path)
     with pytest.raises(RuntimeError):
         runner.submit(lambda _cb: {"ok": True})
     assert runner._pending_count == 0
+
+
+def test_cli_serve_does_not_eagerly_construct_service(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from flask import Flask
+
+    import zkml_emotion.cli as cli_mod
+
+    constructed = 0
+    seen_calls: list[tuple[str, int, bool]] = []
+
+    class _FailIfConstructed:
+        def __init__(self, *args, **kwargs):
+            nonlocal constructed
+            constructed += 1
+            raise AssertionError("cli serve must not construct AnalysisService eagerly")
+
+    monkeypatch.setattr(cli_mod, "AnalysisService", _FailIfConstructed)
+    monkeypatch.setattr(
+        Flask,
+        "run",
+        lambda _self, host="127.0.0.1", port=5000, debug=False, **_kw: seen_calls.append(
+            (str(host), int(port), bool(debug))
+        ),
+    )
+    assert cli_main(["serve", "--host", "127.0.0.1", "--port", "5055"]) == 0
+    assert constructed == 0
+    assert seen_calls == [("127.0.0.1", 5055, False)]

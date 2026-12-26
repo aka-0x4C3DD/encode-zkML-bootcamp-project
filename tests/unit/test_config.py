@@ -66,4 +66,5 @@ def test_io_safe_private_mode_fallback_without_fchmod(
     monkeypatch.delattr(os, "fchmod", raising=False)
     target = write_bytes_artifact(tmp_path, "win_secret.bin", b"win-data", mode=0o600)
     assert target.read_bytes() == b"win-data"
-    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    if os.name != "nt":
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600

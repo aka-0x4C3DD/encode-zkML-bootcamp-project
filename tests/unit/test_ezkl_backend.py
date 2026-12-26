@@ -1,10 +1,10 @@
 import os
-import time
 from pathlib import Path
 
 import numpy as np
 import pytest
 from tests.conftest import make_synthetic_head_spec
+from tests.unit.slow_worker_stub import slow_spawn_prove_worker
 
 from zkml_emotion.domain.exceptions import PrivacyBackendError
 from zkml_emotion.domain.models import EMOTION_LABELS, ClassificationHeadSpec
@@ -12,19 +12,6 @@ from zkml_emotion.ml.head import forward_head
 from zkml_emotion.privacy.baseline import PlaintextBaselineBackend
 from zkml_emotion.privacy.mock_zk import MockZKBackend
 from zkml_emotion.privacy.zk_ezkl import EZKLBackend
-
-
-def _slow_spawn_prove_worker(
-    _input_path: str,
-    _circuit_path: str,
-    witness_path: str,
-    _vk_path: str,
-    _pk_path: str,
-    _srs_path: str,
-    _proof_path: str,
-) -> None:
-    time.sleep(1.5)
-    Path(witness_path).write_text("late", encoding="utf-8")
 
 
 def test_plaintext_and_mock_zk_report_honest_flags(tmp_path: Path) -> None:
@@ -124,13 +111,28 @@ def test_ezkl_backend_rejects_mid_execution_vk_swap_and_timeout(
     monkeypatch.setenv("PYTHONPATH", f"{repo_root}{os.pathsep}{repo_root / 'src'}")
     slow_backend = EZKLBackend(
         max_zkp_posts=2,
-        timeout_sec=0.08,
-        prove_worker=_slow_spawn_prove_worker,
+        timeout_sec=1.5,
+        prove_worker=slow_spawn_prove_worker,
     )
     job_slow = tmp_path / "job_slow"
+    stale_dir = job_slow / "sample_0"
+    stale_dir.mkdir(parents=True, exist_ok=True)
+    stale_proof = stale_dir / "proof.json"
+    stale_proof.write_text("stale", encoding="utf-8")
     with pytest.raises(PrivacyBackendError, match="timeout budget"):
         slow_backend.execute(x, spec, art_dir, job_slow)
-    assert not (job_slow / "sample_0" / "witness.json").exists()
+    assert (stale_dir / "started.flag").is_file()
+    assert not stale_proof.exists()
+    assert not (stale_dir / "late_sentinel.txt").exists()
+
+    # Non-picklable local worker converts start failure to PrivacyBackendError cleanly
+    bad_backend = EZKLBackend(
+        max_zkp_posts=2,
+        timeout_sec=1.0,
+        prove_worker=lambda _p: None,
+    )
+    with pytest.raises(PrivacyBackendError, match="proof generation failed"):
+        bad_backend.execute(x, spec, art_dir, tmp_path / "job_bad_worker")
 
 
 def test_ezkl_invalidates_when_profile_or_linear_weights_change(tmp_path: Path) -> None:
