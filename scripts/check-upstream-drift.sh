@@ -69,6 +69,8 @@ if command -v uv >/dev/null 2>&1; then
     echo "ERROR: requirements.txt has drifted from uv.lock. Run: uv export --frozen --no-dev --extra fhe --extra zkp --no-emit-project -o requirements.txt" >&2
     exit 1
   fi
+else
+  echo "WARNING: uv not found; skipping uv.lock/requirements.txt parity checks." >&2
 fi
 
 while IFS= read -r line; do
