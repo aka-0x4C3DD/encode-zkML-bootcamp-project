@@ -56,6 +56,21 @@ if ! grep -Fq 'package-ecosystem: "uv"' .github/dependabot.yml || ! grep -Fq 'pa
   exit 1
 fi
 
+if command -v uv >/dev/null 2>&1; then
+  if ! uv lock --check; then
+    echo "ERROR: uv.lock is out of sync with pyproject.toml. Run: uv lock" >&2
+    exit 1
+  fi
+  if ! uv_exported="$(uv export --frozen --no-dev --extra fhe --extra zkp --no-emit-project)"; then
+    echo "ERROR: Failed to export locked dependencies from uv.lock." >&2
+    exit 1
+  fi
+  if ! diff -u <(grep -v '^#' requirements.txt) <(printf '%s\n' "$uv_exported" | grep -v '^#') >&2; then
+    echo "ERROR: requirements.txt has drifted from uv.lock. Run: uv export --frozen --no-dev --extra fhe --extra zkp --no-emit-project -o requirements.txt" >&2
+    exit 1
+  fi
+fi
+
 while IFS= read -r line; do
   if [[ "$line" =~ uses:[[:space:]]*([^[:space:]]+) ]]; then
     ref="${BASH_REMATCH[1]}"

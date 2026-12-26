@@ -2,6 +2,8 @@ version: 2
 updates:
   - package-ecosystem: "uv"
     directory: "/"
+    exclude-paths:
+      - "requirements.txt"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -17,6 +19,10 @@ updates:
     schedule:
       interval: "weekly"
       day: "monday"
+    ignore:
+      - dependency-name: "python"
+        versions:
+          - ">= 3.14"
     commit-message:
       prefix: "chore(docker)"
 
