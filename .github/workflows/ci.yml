@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  quality-and-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen --no-build --extra fhe --extra zkp --group dev
+
+      - name: Verify upstream & SSOT parity
+        run: ./scripts/check-upstream-drift.sh --offline
+
+      - name: Verify frontend JavaScript syntax
+        run: node --check src/zkml_emotion/web/static/js/app.js
+
+      - name: Run Ruff lint checks
+        run: .venv/bin/ruff check src tests scripts run_web_app.py
+
+      - name: Run Mypy type checks
+        run: .venv/bin/mypy src
+
+      - name: Run Bandit security scan
+        run: .venv/bin/bandit -q -r src
+
+      - name: Run pip-audit vulnerability check
+        run: .venv/bin/pip-audit
+
+      - name: Run offline test suite with coverage gate
+        run: .venv/bin/pytest -q --cov=src/zkml_emotion --cov-report=term-missing --cov-fail-under=80

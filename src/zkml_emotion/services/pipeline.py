@@ -1,0 +1,264 @@
+"""End-to-end analysis orchestration tying ingestion, ML features, and privacy backends."""
+
+from __future__ import annotations
+
+import tempfile
+import threading
+from collections.abc import Callable, Sequence
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+from zkml_emotion.config import Settings
+from zkml_emotion.domain.exceptions import PrivacyBackendError
+from zkml_emotion.domain.models import (
+    EMOTION_COLORS,
+    EMOTION_LABELS,
+    AnalysisResult,
+    BackendReadiness,
+    ClassificationHeadSpec,
+    PostRecord,
+    PrivacyExecutionResult,
+    PrivacyMode,
+    QueryPlan,
+)
+from zkml_emotion.ingestion.bluesky import BlueskyClient, PostFetcher
+from zkml_emotion.ingestion.query_builder import BlueskyQueryBuilder, QueryBuilder
+from zkml_emotion.ingestion.reranker import SemanticPostReranker
+from zkml_emotion.ml.classifier import EmotionClassifier, create_classifier
+from zkml_emotion.ml.onnx_exporter import ExportedHeadOnnx, export_head_to_onnx
+from zkml_emotion.privacy.base import PrivacyBackend
+from zkml_emotion.privacy.factory import create_privacy_backend
+
+
+class AnalysisService:
+    """Thread-safe coordinator executing ingestion -> rerank -> feature extraction -> privacy."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        classifier: EmotionClassifier | None = None,
+        fetcher: PostFetcher | None = None,
+        query_builder: QueryBuilder | None = None,
+        reranker: SemanticPostReranker | None = None,
+        backends: dict[PrivacyMode, PrivacyBackend] | None = None,
+    ) -> None:
+        """Initialize service dependencies with safe defaults from Settings."""
+        self._settings = settings
+        self._classifier = classifier or create_classifier(settings)
+        self._fetcher: PostFetcher = fetcher or BlueskyClient(
+            public_appview=settings.bluesky_public_appview,
+            timeout_sec=settings.bluesky_timeout_sec,
+        )
+        self._query_builder: QueryBuilder = query_builder or BlueskyQueryBuilder(
+            max_question_length=settings.max_question_length,
+        )
+        self._reranker = reranker or SemanticPostReranker(
+            min_similarity=settings.min_similarity,
+        )
+        self._backends: dict[PrivacyMode, PrivacyBackend] = dict(backends or {})
+        self._backend_lock = threading.Lock()
+
+    @property
+    def settings(self) -> Settings:
+        """Return active application settings."""
+        return self._settings
+
+    @property
+    def classifier(self) -> EmotionClassifier:
+        """Return active emotion classifier."""
+        return self._classifier
+
+    def get_backend(self, mode: PrivacyMode | None = None) -> PrivacyBackend:
+        """Lazily instantiate and cache a PrivacyBackend for the requested mode."""
+        target = mode or self._settings.privacy_backend
+        with self._backend_lock:
+            backend = self._backends.get(target)
+            if backend is None:
+                backend = create_privacy_backend(self._settings, mode_override=target)
+                self._backends[target] = backend
+            return backend
+
+    def resolve_artifact_dir(self, mode: PrivacyMode | None = None) -> Path:
+        """Return isolated artifact directory for the specified privacy backend."""
+        target = mode or self._settings.privacy_backend
+        if target == "fhe":
+            return self._settings.resolve_fhe_dir()
+        if target == "zkp":
+            return self._settings.resolve_ezkl_dir()
+        return self._settings.resolve_runtime_dir() / target
+
+    def export_head_onnx(self, output_path: Path | None = None) -> ExportedHeadOnnx:
+        """Export active classification head to fixed-shape ONNX with ORT parity check."""
+        target = output_path or (self._settings.resolve_models_dir() / "emotion_head.onnx")
+        return export_head_to_onnx(self._classifier.head_spec(), target)
+
+    def prepare_backend(self, mode: PrivacyMode | None = None) -> BackendReadiness:
+        """Prepare artifacts and SHA-256 manifests for the target privacy backend."""
+        target = mode or self._settings.privacy_backend
+        backend = self.get_backend(target)
+        return backend.prepare(
+            self._classifier.head_spec(),
+            self.resolve_artifact_dir(target),
+        )
+
+    def is_backend_prepared(self, mode: PrivacyMode | None = None) -> bool:
+        """Return True iff the target backend's pinned artifacts exist and verify."""
+        target = mode or self._settings.privacy_backend
+        try:
+            backend = self.get_backend(target)
+            return backend.is_prepared(
+                self._classifier.head_spec(),
+                self.resolve_artifact_dir(target),
+            )
+        except Exception:
+            return False
+
+    def verify_credentials(self, username: str, password: str) -> bool:
+        """Validate Bluesky credentials via the configured PostFetcher."""
+        return self._fetcher.verify_credentials(username, password)
+
+    def evaluate_split_client_fhe(
+        self,
+        public_context_bytes: bytes,
+        encrypted_features_payload: bytes,
+    ) -> bytes:
+        """Evaluate client-encrypted features using only a public CKKS context."""
+        from zkml_emotion.privacy.fhe_tenseal import FHEPublicEvaluator
+
+        evaluator = FHEPublicEvaluator()
+        return evaluator.evaluate_encrypted(
+            public_context_bytes=public_context_bytes,
+            encrypted_features_payload=encrypted_features_payload,
+            head_spec=self._classifier.head_spec(),
+        )
+
+    def _empty_analysis_result(
+        self,
+        query_plan: QueryPlan,
+        mode: PrivacyMode,
+        head_spec: ClassificationHeadSpec,
+    ) -> AnalysisResult:
+        """Build an empty AnalysisResult when no Bluesky posts match."""
+        empty_counts = {label: 0 for label in EMOTION_LABELS}
+        return AnalysisResult(
+            question=query_plan.original_question,
+            query_plan=query_plan,
+            post_count=0,
+            fetched_count=0,
+            overall_emotion="neutral",
+            emotion_counts=empty_counts,
+            emotion_scores={label: 0.0 for label in EMOTION_LABELS},
+            colors=[EMOTION_COLORS[label] for label in empty_counts],
+            emotions_data=[],
+            sample_posts=[],
+            privacy={
+                "mode": mode,
+                "verified": False,
+                "is_mock": mode == "mock_zk",
+                "privacy_boundary": "none",
+            },
+            classifier_profile=self._classifier.profile_name,
+            head_architecture=head_spec.architecture,
+        )
+
+    def _run_privacy_stage(
+        self,
+        ranked: Sequence[PostRecord],
+        mode: PrivacyMode,
+        head_spec: ClassificationHeadSpec,
+    ) -> PrivacyExecutionResult:
+        """Extract features and run the configured privacy backend inside an isolated dir."""
+        features = self._classifier.extract_features([post.text for post in ranked])
+        backend = self.get_backend(mode)
+        artifact_dir = self.resolve_artifact_dir(mode)
+        with tempfile.TemporaryDirectory(prefix="zkml_job_") as tmp_dir:
+            privacy_res = backend.execute(features, head_spec, artifact_dir, Path(tmp_dir))
+        if privacy_res.mode == "zkp" and not privacy_res.verified:
+            raise PrivacyBackendError("Zero-knowledge proof verification failed.")
+        return privacy_res
+
+    def analyze_question(
+        self,
+        question: str,
+        limit: int | None = None,
+        backend_mode: PrivacyMode | None = None,
+        credentials: tuple[str, str] | None = None,
+        progress_cb: Callable[[int, str], None] | None = None,
+    ) -> AnalysisResult:
+        """Run query planning, Bluesky fetch, semantic reranking, and private inference."""
+        mode = backend_mode or self._settings.privacy_backend
+        effective_limit = min(
+            max(1, limit or self._settings.default_post_limit),
+            self._settings.max_post_limit,
+        )
+        _notify(progress_cb, 20, "Building search query plan")
+        query_plan = self._query_builder.build_query_plan(question)
+
+        _notify(progress_cb, 35, "Fetching public Bluesky posts")
+        candidates = self._fetcher.search(
+            query_plan, limit=effective_limit, credentials=credentials
+        )
+        head_spec = self._classifier.head_spec()
+        if not candidates:
+            return self._empty_analysis_result(query_plan, mode, head_spec)
+
+        _notify(progress_cb, 55, "Reranking posts by semantic relevance")
+        ranked = self._reranker.rerank(
+            query_plan.original_question,
+            candidates,
+            embedder=self._classifier,
+            limit=effective_limit,
+        )
+        if mode == "zkp":
+            ranked = ranked[: self._settings.max_zkp_posts]
+
+        _notify(progress_cb, 70, f"Extracting features and executing {mode} backend")
+        privacy_res = self._run_privacy_stage(ranked, mode, head_spec)
+        _notify(progress_cb, 90, "Aggregating verified predictions")
+        agg = self._classifier.aggregate_from_logits(ranked, privacy_res.logits)
+        return AnalysisResult(
+            question=query_plan.original_question,
+            query_plan=query_plan,
+            post_count=len(ranked),
+            fetched_count=len(candidates),
+            overall_emotion=agg.overall_emotion,
+            emotion_counts=agg.emotion_counts,
+            emotion_scores=agg.emotion_scores,
+            colors=agg.colors,
+            emotions_data=agg.emotions_data,
+            sample_posts=[post.text for post in ranked],
+            privacy=_privacy_result_payload(privacy_res),
+            classifier_profile=self._classifier.profile_name,
+            head_architecture=head_spec.architecture,
+        )
+
+
+def _privacy_result_payload(privacy_res: PrivacyExecutionResult) -> dict[str, Any]:
+    """Serialize PrivacyExecutionResult fields into the API privacy dict."""
+    return {
+        "mode": privacy_res.mode,
+        "verified": privacy_res.verified,
+        "is_mock": privacy_res.is_mock,
+        "privacy_boundary": privacy_res.privacy_boundary,
+        "execution_ms": privacy_res.execution_ms,
+        "artifacts_digest": privacy_res.artifacts_digest,
+        "metadata": privacy_res.metadata,
+    }
+
+
+def result_to_dict(result: AnalysisResult) -> dict[str, Any]:
+    """Convert an AnalysisResult into a JSON-serializable response payload."""
+    payload = asdict(result)
+    payload["success"] = True
+    return payload
+
+
+def _notify(
+    cb: Callable[[int, str], None] | None,
+    progress: int,
+    message: str,
+) -> None:
+    """Invoke progress callback if supplied."""
+    if cb is not None:
+        cb(progress, message)

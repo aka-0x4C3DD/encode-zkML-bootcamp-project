@@ -1,0 +1,51 @@
+codecov:
+  require_ci_to_pass: true
+  notify:
+    wait_for_ci: true
+
+coverage:
+  precision: 2
+  round: down
+  range: "70...95"
+  status:
+    project:
+      default:
+        target: auto
+        threshold: 1%
+    patch:
+      default:
+        target: 80%
+        informational: false
+
+comment:
+  layout: "condensed_header, diff, flags, components"
+  behavior: default
+  require_changes: true
+
+component_management:
+  individual_components:
+    - component_id: ingestion
+      name: ingestion
+      paths:
+        - src/zkml_emotion/ingestion/**
+    - component_id: ml
+      name: ml
+      paths:
+        - src/zkml_emotion/ml/**
+    - component_id: privacy
+      name: privacy
+      paths:
+        - src/zkml_emotion/privacy/**
+    - component_id: services
+      name: services
+      paths:
+        - src/zkml_emotion/services/**
+        - src/zkml_emotion/cli.py
+    - component_id: web
+      name: web
+      paths:
+        - src/zkml_emotion/web/**
+
+ignore:
+  - "tests/**"
+  - "scripts/**"

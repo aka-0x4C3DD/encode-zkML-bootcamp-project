@@ -1,0 +1,100 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "zkml-emotion"
+version = "1.0.0"
+description = "Privacy-preserving Bluesky emotion analysis with Model2Vec potion-base-8M, TenSEAL CKKS FHE, and EZKL Halo2 ZKP"
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+license = { file = "LICENSE" }
+dependencies = [
+    "atproto>=0.0.55,<1.0",
+    "flask>=3.1,<4.0",
+    "flask-limiter>=3.8,<5.0",
+    "flask-wtf>=1.2.2,<2.0",
+    "gunicorn>=23.0,<28.0",
+    "model2vec>=0.4.0,<1.0",
+    "numpy>=2.5.5,<3.0",
+    "onnx>=1.17,<2.0",
+    "onnxruntime>=1.20,<2.0",
+    "packaging>=24.0,<28.0",
+    "pydantic>=2.10,<3.0",
+    "pydantic-settings>=2.7,<3.0",
+]
+
+[project.optional-dependencies]
+fhe = [
+    "tenseal>=0.3.18,<0.4",
+]
+zkp = [
+    "ezkl>=23.0.5,<24.0",
+]
+transformers = [
+    "torch>=2.5,<3.0",
+    "transformers>=4.48,<6.0",
+]
+all = [
+    "zkml-emotion[fhe,zkp,transformers]",
+]
+
+[project.scripts]
+zkml-emotion = "zkml_emotion.cli:main"
+
+[dependency-groups]
+dev = [
+    "bandit>=1.8",
+    "hypothesis>=6.120",
+    "mypy>=1.14",
+    "pip-audit>=2.7",
+    "pytest>=8.3",
+    "pytest-cov>=6.0",
+    "ruff>=0.9",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/zkml_emotion"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "SIM", "C90", "D"]
+ignore = ["D104", "D203", "D213"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S101", "S105", "S106", "D100", "D101", "D102", "D103", "D107"]
+"src/main.py" = ["D100"]
+"run_web_app.py" = ["D100"]
+
+[tool.mypy]
+python_version = "3.13"
+ignore_missing_imports = true
+check_untyped_defs = true
+warn_unused_ignores = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "src"]
+addopts = "-ra"
+
+[tool.coverage.run]
+source = ["src/zkml_emotion"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+exclude_lines = [
+    "pragma: no cover",
+    "if TYPE_CHECKING:",
+    "if __name__ == .__main__.:",
+]

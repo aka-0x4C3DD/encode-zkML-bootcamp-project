@@ -1,0 +1,157 @@
+import json
+import os
+import stat
+import sys
+import tomllib
+from pathlib import Path
+
+import numpy as np
+import onnxruntime as ort
+import pytest
+from packaging.version import Version
+from tests.conftest import make_synthetic_head_spec
+
+from zkml_emotion.config import Settings, _parse_numpy_version, verify_runtime_compatibility
+from zkml_emotion.domain.exceptions import ConfigurationError
+from zkml_emotion.io_safe import (
+    resolve_contained_dir,
+    resolve_contained_path,
+    write_bytes_artifact,
+    write_text_artifact,
+)
+from zkml_emotion.ml.head import forward_head
+from zkml_emotion.ml.onnx_exporter import export_head_to_onnx
+from zkml_emotion.privacy.fhe_tenseal import FHEClientKeyring, FHEPublicEvaluator
+
+
+def test_production_requires_strong_secret_key(tmp_path: Path) -> None:
+    cfg = Settings(env="production", base_dir=tmp_path, secret_key="short")
+    with pytest.raises(ConfigurationError):
+        cfg.validate_security()
+
+
+def test_production_forbids_flask_debug(tmp_path: Path) -> None:
+    cfg = Settings(
+        env="production",
+        base_dir=tmp_path,
+        secret_key="a" * 40,
+        flask_debug=True,
+    )
+    with pytest.raises(ConfigurationError):
+        cfg.validate_security()
+
+
+def test_runtime_paths_resolve_under_configured_runtime_dir(tmp_path: Path) -> None:
+    cfg = Settings(env="testing", base_dir=tmp_path, runtime_dir=tmp_path / "rt")
+    assert cfg.resolve_models_dir() == (tmp_path / "rt" / "models").resolve()
+    assert cfg.resolve_fhe_dir() == (tmp_path / "rt" / "fhe").resolve()
+    assert cfg.resolve_ezkl_dir() == (tmp_path / "rt" / "ezkl").resolve()
+    assert cfg.resolve_results_dir() == (tmp_path / "rt" / "results").resolve()
+    assert len(cfg.validate_security()) == 64
+
+
+def test_io_safe_containment_and_private_mode_enforcement(tmp_path: Path) -> None:
+    for bad_name in ("", ".", "..", "../escape.bin", "sub/file.bin", "sub\\file.bin"):
+        with pytest.raises(ValueError):
+            resolve_contained_path(tmp_path, bad_name)
+
+    sub = resolve_contained_dir(tmp_path, "sample_0")
+    assert sub == (tmp_path / "sample_0").resolve() and sub.is_dir()
+
+    txt_path = write_text_artifact(tmp_path, "note.txt", "ok")
+    assert txt_path.read_text(encoding="utf-8") == "ok"
+
+    secret_path = tmp_path / "secret.bin"
+    secret_path.write_bytes(b"stale")
+    secret_path.chmod(0o644)
+    written = write_bytes_artifact(tmp_path, "secret.bin", b"new-secret", mode=0o600)
+    assert written.read_bytes() == b"new-secret"
+    assert stat.S_IMODE(written.stat().st_mode) == 0o600
+
+
+def test_io_safe_private_mode_fallback_without_fchmod(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delattr(os, "fchmod", raising=False)
+    target = write_bytes_artifact(tmp_path, "win_secret.bin", b"win-data", mode=0o600)
+    assert target.read_bytes() == b"win-data"
+    if os.name != "nt":
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+
+def test_python_and_numpy_abi_compatibility_across_backends(tmp_path: Path) -> None:
+    py_ver, np_ver = verify_runtime_compatibility()
+    assert py_ver >= (3, 12, 0)
+    assert np_ver >= (2, 5, 5)
+
+    repo_root = Path(__file__).resolve().parents[2]
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    project = pyproject["project"]
+    assert project["requires-python"] == ">=3.12,<3.14"
+    assert any(dep.startswith("numpy>=2.5.5") for dep in project["dependencies"])
+    extras = project["optional-dependencies"]
+    assert {"fhe", "zkp", "transformers", "all"} <= set(extras)
+    assert "zkml-emotion[fhe,zkp,transformers]" in extras["all"]
+
+    lock_data = tomllib.loads((repo_root / "uv.lock").read_text(encoding="utf-8"))
+    numpy_pkgs = [p for p in lock_data.get("package", []) if p.get("name") == "numpy"]
+    assert numpy_pkgs and all(
+        Version(str(pkg["version"])) >= Version("2.5.5") for pkg in numpy_pkgs
+    )
+
+    spec = make_synthetic_head_spec(tmp_path)
+    rng = np.random.default_rng(seed=7)
+    features = np.ascontiguousarray(
+        rng.normal(0.0, 0.25, size=(2, spec.input_dim)),
+        dtype=np.float32,
+    )
+
+    # (a) Polynomial head evaluation
+    logits = forward_head(spec, features)
+    assert logits.shape == (2, spec.output_dim)
+    assert logits.dtype == np.float32
+    assert np.all(np.isfinite(logits))
+
+    # (b) Fixed-shape ONNX export and ORT InferenceSession parity
+    exported = export_head_to_onnx(spec, tmp_path / "abi_head.onnx")
+    assert exported.max_abs_diff < 1e-5
+    session = ort.InferenceSession(str(exported.onnx_path), providers=["CPUExecutionProvider"])
+    ort_out = session.run([exported.output_name], {exported.input_name: features[:1]})[0]
+    assert np.allclose(ort_out, logits[:1], atol=1e-5)
+
+    # (c) TenSEAL CKKS FHE float64 encryption -> public polyval evaluation -> decryption
+    keyring = FHEClientKeyring.generate(spec.architecture)
+    enc_features = keyring.encrypt_features(np.ascontiguousarray(features[:1], dtype=np.float64))
+    enc_logits = FHEPublicEvaluator().evaluate_encrypted(
+        keyring.public_context_bytes(),
+        enc_features,
+        spec,
+    )
+    dec_logits = keyring.decrypt_predictions(enc_logits, spec.output_dim)
+    assert np.allclose(dec_logits, logits[:1], atol=1e-3)
+
+    # (d) Pure-Python float JSON serialization for EZKL input_data
+    ezkl_payload = {"input_data": [[float(v) for v in features[0]]]}
+    round_trip = json.loads(json.dumps(ezkl_payload))
+    assert isinstance(round_trip["input_data"][0][0], float)
+    assert len(round_trip["input_data"][0]) == spec.input_dim
+
+
+def test_verify_runtime_compatibility_rejects_unsupported_versions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert _parse_numpy_version("2.5.5") == (2, 5, 5)
+    assert _parse_numpy_version("2.6.0") == (2, 6, 0)
+    assert _parse_numpy_version("2.5.5+cpu") == (2, 5, 5)
+    assert _parse_numpy_version("2.6.0rc1") == (2, 6, 0)
+
+    monkeypatch.setattr(sys, "version_info", (3, 11, 9, "final", 0))
+    with pytest.raises(RuntimeError, match="Unsupported Python runtime"):
+        verify_runtime_compatibility()
+
+    monkeypatch.undo()
+    for bad_ver in ("2.4.6+cpu", "2.5.5rc1", "2.5.5.dev0", "not-a-version"):
+        monkeypatch.setattr(np, "__version__", bad_ver)
+        with pytest.raises(RuntimeError, match="NumPy version"):
+            verify_runtime_compatibility()

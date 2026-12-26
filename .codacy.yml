@@ -1,0 +1,44 @@
+---
+engines:
+  bandit:
+    enabled: true
+    exclude_paths:
+      - "tests/**"
+  lizard:
+    enabled: true
+    exclude_paths:
+      - "tests/**"
+  prospector:
+    enabled: true
+    exclude_paths:
+      - "tests/**"
+  pylintpython3:
+    enabled: true
+    exclude_paths:
+      - "tests/**"
+  ruff:
+    enabled: true
+    exclude_paths:
+      - "tests/**"
+  semgrep:
+    enabled: true
+    exclude_paths:
+      - "tests/**"
+  opengrep:
+    enabled: true
+    exclude_paths:
+      - "tests/**"
+  metric:
+    exclude_paths:
+      - "tests/**"
+  duplication:
+    exclude_paths:
+      - "tests/**"
+exclude_paths:
+  - "runtime_artifacts/**"
+  - ".venv/**"
+  - "graphify-out/**"
+  - ".qlty/**"
+  - "src/zkml_emotion/ml/assets/**"
+  - "requirements.txt"
+  - "uv.lock"

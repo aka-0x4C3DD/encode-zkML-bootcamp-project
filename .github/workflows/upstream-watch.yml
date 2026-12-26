@@ -1,0 +1,25 @@
+name: Upstream Drift Watch
+
+on:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  watch-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run offline and online runtime EOL checks
+        run: |
+          set -euo pipefail
+          ./scripts/check-upstream-drift.sh --offline
+          ./scripts/check-upstream-drift.sh --online

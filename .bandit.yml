@@ -1,0 +1,6 @@
+exclude_dirs:
+  - tests
+  - .venv
+  - runtime_artifacts
+  - .qlty
+  - graphify-out
