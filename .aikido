@@ -1,9 +1,20 @@
+# Aikido Security repository scan & AutoFix configuration
+# Note: exclude.paths uses simple string inclusion (wildcards are not supported).
 exclude:
   paths:
-    - runtime_artifacts
-    - .venv
+    - runtime_artifacts/
+    - .venv/
+    - graphify-out/
+    - .qlty/
+    - .sonar-config.json
+    - src/zkml_emotion/ml/assets/
 
 autofix:
-  fix_context: AGENTS.md
+  fix_context:
+    - path: AGENTS.md
+      language: python
   pr_config:
-    commit_prefix: "fix(security):"
+    branch_prefix: "fix/aikido-"
+    title_prefix: "fix(security): "
+    commit_prefix: "fix(security): "
+    auto_merge: false

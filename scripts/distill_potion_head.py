@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import random
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -93,8 +92,9 @@ def load_balanced_corpus(samples_per_class: int, seed: int) -> tuple[list[str], 
         repo_id="mrm8488/goemotions",
         filename="goemotions.csv",
         repo_type="dataset",
+        revision="bd3ed9a7817b7a9f0742593ac893ab7b2dc2b996",
     )
-    rng = random.Random(seed)  # noqa: S311
+    rng = np.random.default_rng(seed)
     buckets: dict[str, list[str]] = defaultdict(list)
     seen_texts: set[str] = set()
 
@@ -115,17 +115,15 @@ def load_balanced_corpus(samples_per_class: int, seed: int) -> tuple[list[str], 
     labels: list[int] = []
     for idx, emotion in enumerate(EMOTION_LABELS):
         pool = list(buckets[emotion])
-        rng.shuffle(pool)
+        shuffled_pool = [pool[int(i)] for i in rng.permutation(len(pool))]
         curated = _CURATED_SOCIAL_EXAMPLES[emotion]
-        selected = curated + pool[: max(0, samples_per_class - len(curated))]
+        selected = curated + shuffled_pool[: max(0, samples_per_class - len(curated))]
         for sentence in selected:
             texts.append(sentence)
             labels.append(idx)
 
-    paired = list(zip(texts, labels, strict=True))
-    rng.shuffle(paired)
-    shuffled_texts, shuffled_labels = zip(*paired, strict=True)
-    return list(shuffled_texts), list(shuffled_labels)
+    order = rng.permutation(len(texts))
+    return [texts[int(i)] for i in order], [labels[int(i)] for i in order]
 
 
 def _pick_canonical_label(row: dict[str, Any]) -> str | None:

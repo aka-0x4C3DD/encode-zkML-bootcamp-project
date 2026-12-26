@@ -1,0 +1,6 @@
+MinLineCount: 20
+IgnorePatterns:
+  - "**/tests/**"
+  - "**/*test*"
+  - "**/assets/**"
+  - "**/runtime_artifacts/**"

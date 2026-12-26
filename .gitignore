@@ -183,3 +183,7 @@ setup_log_*.txt
 tools/
 tee.exe
 !src/zkml_emotion/ml/assets/
+
+# Local analysis & coverage artifacts
+graphify-out/
+lcov.info
