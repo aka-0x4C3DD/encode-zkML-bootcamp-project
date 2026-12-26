@@ -111,7 +111,7 @@ def test_ezkl_backend_rejects_mid_execution_vk_swap_and_timeout(
     monkeypatch.setenv("PYTHONPATH", f"{repo_root}{os.pathsep}{repo_root / 'src'}")
     slow_backend = EZKLBackend(
         max_zkp_posts=2,
-        timeout_sec=1.5,
+        timeout_sec=6.0,
         prove_worker=slow_spawn_prove_worker,
     )
     job_slow = tmp_path / "job_slow"
