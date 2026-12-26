@@ -52,7 +52,13 @@ class JobRunner:
             self._jobs[job_id] = record
             self._pending_count += 1
 
-        self._executor.submit(self._run_job, job_id, fn)
+        try:
+            self._executor.submit(self._run_job, job_id, fn)
+        except Exception:
+            with self._lock:
+                self._jobs.pop(job_id, None)
+                self._pending_count = max(0, self._pending_count - 1)
+            raise
         return record
 
     def get(self, job_id: str) -> JobRecord | None:

@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+import pytest
 from tests.conftest import FakeEmotionClassifier, FakePostFetcher, make_synthetic_head_spec
 
 from zkml_emotion.cli import main as cli_main
@@ -120,6 +121,11 @@ def test_async_job_lifecycle_legacy_shims_and_auth_test(tmp_path: Path) -> None:
     assert any("<img src=x onerror=alert(1)>" in post for post in res["sample_posts"])
     assert client.get("/api/v1/jobs/nonexistent-id").status_code == 404
 
+    async_proof = client.post("/generate_proof", headers=headers)
+    assert async_proof.status_code == 200
+    assert async_proof.get_json()["is_verified"] is False
+    assert async_proof.get_json()["is_mock"] is True
+
     legacy_analyze = client.post(
         "/analyze",
         data={"question": "ethereum zkml"},
@@ -185,6 +191,8 @@ def test_split_client_fhe_endpoint_end_to_end(tmp_path: Path) -> None:
         headers=headers,
     )
     assert bad.status_code == 400
+    assert "traceback" not in bad.get_json()["error"].lower()
+    assert "CKKS" not in bad.get_json()["error"]
 
 
 def test_concurrent_fhe_jobs_isolate_temp_dirs_and_results(tmp_path: Path) -> None:
@@ -218,6 +226,8 @@ def test_cli_export_prepare_analyze_visualize_and_password_block(tmp_path: Path)
     assert "<svg xmlns=" in svg_text and "Emotion Analysis" in svg_text
 
     assert cli_main(["analyze", "--question", "zk", "--password", "unsafe"], service=svc) == 2
+    assert cli_main(["--password", "unsafe", "analyze", "--question", "zk"], service=svc) == 2
+    assert cli_main(["analyze", "--question", "zk", "--password", ""], service=svc) == 2
     assert cli_main(["--question", "zk", "--password", "unsafe"], service=svc) == 2
 
     runner = JobRunner(max_workers=1, max_queued=1)
@@ -234,3 +244,7 @@ def test_cli_export_prepare_analyze_visualize_and_password_block(tmp_path: Path)
     assert queued_429.status_code == 429
     gate.set_result({"ok": True})
     runner.shutdown(wait=True)
+
+    with pytest.raises(RuntimeError):
+        runner.submit(lambda _cb: {"ok": True})
+    assert runner._pending_count == 0

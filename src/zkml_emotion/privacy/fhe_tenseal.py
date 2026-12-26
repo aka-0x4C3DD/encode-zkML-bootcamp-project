@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import stat
 import threading
 import time
@@ -21,13 +20,18 @@ from zkml_emotion.domain.models import (
     PrivacyExecutionResult,
     PrivacyMode,
 )
-from zkml_emotion.io_safe import write_json_artifact
+from zkml_emotion.io_safe import (
+    resolve_contained_path,
+    write_bytes_artifact,
+    write_json_artifact,
+)
 from zkml_emotion.ml.head import compute_file_sha256
 from zkml_emotion.privacy.framing import pack_frames, unpack_frames
 
 _MANIFEST_NAME = "fhe.prepared.json"
 _PUBLIC_CTX_NAME = "public_context.ts"
 _KEYRING_FILE_NAME = "client_keyring_context.ts"
+_OWNER_RW_MODE = stat.S_IRUSR | stat.S_IWUSR
 
 
 class FHEClientKeyring:
@@ -174,7 +178,7 @@ class TenSEALFHEBackend:
         self._classifier_profile = classifier_profile
         self._evaluator = FHEPublicEvaluator()
         self._cache_lock = threading.Lock()
-        self._cached_key: tuple[Path, str] | None = None
+        self._cached_key: tuple[Path, str, str] | None = None
         self._cached_bytes: tuple[bytes, bytes] | None = None
 
     def prepare(
@@ -187,15 +191,19 @@ class TenSEALFHEBackend:
         artifact_dir.mkdir(parents=True, exist_ok=True)
 
         keyring = FHEClientKeyring.generate(head_spec.architecture)
-        pub_path = artifact_dir / _PUBLIC_CTX_NAME
-        sec_path = artifact_dir / _KEYRING_FILE_NAME
-
         pub_bytes = keyring.public_context_bytes()
         sec_bytes = keyring.secret_context_bytes()
-        pub_path.write_bytes(pub_bytes)
-        _write_private_file(sec_path, sec_bytes)
+
+        pub_path = write_bytes_artifact(artifact_dir, _PUBLIC_CTX_NAME, pub_bytes)
+        sec_path = write_bytes_artifact(
+            artifact_dir,
+            _KEYRING_FILE_NAME,
+            sec_bytes,
+            mode=_OWNER_RW_MODE,
+        )
 
         pub_sha = compute_file_sha256(pub_path)
+        sec_sha = compute_file_sha256(sec_path)
         manifest = {
             "backend": self.mode,
             "classifier_profile": self._classifier_profile,
@@ -204,10 +212,11 @@ class TenSEALFHEBackend:
             "output_dim": head_spec.output_dim,
             "head_manifest_sha256": head_spec.manifest_sha256,
             "public_context_sha256": pub_sha,
+            "secret_context_sha256": sec_sha,
         }
         write_json_artifact(artifact_dir, _MANIFEST_NAME, manifest)
         with self._cache_lock:
-            self._cached_key = (artifact_dir, pub_sha)
+            self._cached_key = (artifact_dir, pub_sha, sec_sha)
             self._cached_bytes = (pub_bytes, sec_bytes)
 
         return BackendReadiness(
@@ -226,9 +235,9 @@ class TenSEALFHEBackend:
     ) -> bool:
         """Return True iff public/secret context files exist and match pinned SHA-256."""
         artifact_dir = Path(artifact_dir).resolve()
-        manifest_path = artifact_dir / _MANIFEST_NAME
-        pub_path = artifact_dir / _PUBLIC_CTX_NAME
-        sec_path = artifact_dir / _KEYRING_FILE_NAME
+        manifest_path = resolve_contained_path(artifact_dir, _MANIFEST_NAME, create_base=False)
+        pub_path = resolve_contained_path(artifact_dir, _PUBLIC_CTX_NAME, create_base=False)
+        sec_path = resolve_contained_path(artifact_dir, _KEYRING_FILE_NAME, create_base=False)
         if not (manifest_path.is_file() and pub_path.is_file() and sec_path.is_file()):
             return False
         try:
@@ -242,6 +251,7 @@ class TenSEALFHEBackend:
             and data.get("output_dim") == head_spec.output_dim
             and data.get("head_manifest_sha256") == head_spec.manifest_sha256
             and data.get("public_context_sha256") == compute_file_sha256(pub_path)
+            and data.get("secret_context_sha256") == compute_file_sha256(sec_path)
         )
 
     def execute(
@@ -260,31 +270,35 @@ class TenSEALFHEBackend:
                 "Run `zkml-emotion prepare-backend` first."
             )
 
-        pub_sha = compute_file_sha256(artifact_dir / _PUBLIC_CTX_NAME)
+        pub_path = resolve_contained_path(artifact_dir, _PUBLIC_CTX_NAME, create_base=False)
+        sec_path = resolve_contained_path(artifact_dir, _KEYRING_FILE_NAME, create_base=False)
+        pub_sha = compute_file_sha256(pub_path)
+        sec_sha = compute_file_sha256(sec_path)
+        cache_key = (artifact_dir, pub_sha, sec_sha)
         with self._cache_lock:
-            if self._cached_key == (artifact_dir, pub_sha) and self._cached_bytes is not None:
+            if self._cached_key == cache_key and self._cached_bytes is not None:
                 pub_bytes, sec_bytes = self._cached_bytes
             else:
-                pub_bytes = (artifact_dir / _PUBLIC_CTX_NAME).read_bytes()
-                sec_bytes = (artifact_dir / _KEYRING_FILE_NAME).read_bytes()
-                self._cached_key = (artifact_dir, pub_sha)
+                pub_bytes = pub_path.read_bytes()
+                sec_bytes = sec_path.read_bytes()
+                self._cached_key = cache_key
                 self._cached_bytes = (pub_bytes, sec_bytes)
         keyring = FHEClientKeyring.from_secret_bytes(sec_bytes, head_spec.architecture)
 
+        job_dir = Path(job_dir).resolve()
         job_dir.mkdir(parents=True, exist_ok=True)
         enc_features_payload = keyring.encrypt_features(features)
-        (job_dir / "encrypted_features.zkf").write_bytes(enc_features_payload)
+        write_bytes_artifact(job_dir, "encrypted_features.zkf", enc_features_payload)
 
         enc_logits_payload = self._evaluator.evaluate_encrypted(
             public_context_bytes=pub_bytes,
             encrypted_features_payload=enc_features_payload,
             head_spec=head_spec,
         )
-        (job_dir / "encrypted_logits.zkf").write_bytes(enc_logits_payload)
+        write_bytes_artifact(job_dir, "encrypted_logits.zkf", enc_logits_payload)
 
         logits = keyring.decrypt_predictions(enc_logits_payload, head_spec.output_dim)
         elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
-        pub_sha = compute_file_sha256(artifact_dir / _PUBLIC_CTX_NAME)
         return PrivacyExecutionResult(
             logits=logits,
             mode=self.mode,
@@ -300,9 +314,3 @@ class TenSEALFHEBackend:
                 "framing_format": "ZKF1",
             },
         )
-
-
-def _write_private_file(path: Path, data: bytes) -> None:
-    """Write secret key bytes with owner-only (0600) permissions."""
-    path.write_bytes(data)
-    os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)

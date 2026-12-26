@@ -19,7 +19,7 @@ _REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         r"\1[REDACTED]",
     ),
     (
-        re.compile(r"(https?://)[^/@\s]+:[^/@\s]+@"),
+        re.compile(r"(https?://)[^/:@\s]+:[^/@\s]+@"),
         r"\1[REDACTED]@",
     ),
 )

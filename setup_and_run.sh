@@ -34,7 +34,7 @@ PORT="${ZKML_FLASK_PORT:-5000}"
 
 if command -v uv >/dev/null 2>&1; then
   log "SYSTEM" "Syncing environment via uv..."
-  uv sync --extra fhe --extra zkp 2>&1 | tee -a "$LOG_FILE"
+  uv sync --frozen --no-build --extra fhe --extra zkp 2>&1 | tee -a "$LOG_FILE"
   PYTHON_BIN=".venv/bin/python"
   GUNICORN_BIN=".venv/bin/gunicorn"
 else
@@ -42,15 +42,15 @@ else
     log "ERROR" "Neither uv nor python3 is available on PATH."
     exit 1
   fi
-  if [ ! -d ".venv" ]; then
+  if [[ ! -d ".venv" ]]; then
     log "SYSTEM" "Creating virtual environment in .venv..."
     python3 -m venv .venv 2>&1 | tee -a "$LOG_FILE"
   fi
   PYTHON_BIN=".venv/bin/python"
   GUNICORN_BIN=".venv/bin/gunicorn"
-  log "SYSTEM" "Installing package and extras [${EXTRAS}] via pip..."
-  "$PYTHON_BIN" -m pip install --upgrade pip 2>&1 | tee -a "$LOG_FILE"
-  "$PYTHON_BIN" -m pip install -e ".[${EXTRAS}]" 2>&1 | tee -a "$LOG_FILE"
+  log "SYSTEM" "Installing hash-verified wheels [${EXTRAS}] via pip..."
+  "$PYTHON_BIN" -m pip install --only-binary :all: --require-hashes -r requirements.txt 2>&1 | tee -a "$LOG_FILE"
+  export PYTHONPATH="${SCRIPT_DIR}/src${PYTHONPATH:+:${PYTHONPATH}}"
 fi
 
 log "SYSTEM" "Ensuring distilled head ONNX artifact is exported..."
@@ -63,5 +63,5 @@ else
   log "SYSTEM" "Privacy backend already prepared (manifest verified)."
 fi
 
-log "SUCCESS" "Setup complete. Starting Gunicorn on http://${HOST}:${PORT}"
+log "SUCCESS" "Setup complete. Starting Gunicorn bound to ${HOST}:${PORT}"
 exec "$GUNICORN_BIN" --workers 1 --threads 4 --bind "${HOST}:${PORT}" "zkml_emotion.web:create_app()"

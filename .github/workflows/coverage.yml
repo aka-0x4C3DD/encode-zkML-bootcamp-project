@@ -31,12 +31,12 @@ jobs:
           enable-cache: true
 
       - name: Install dependencies
-        run: uv sync --frozen --extra fhe --extra zkp --group dev
+        run: uv sync --frozen --no-build --extra fhe --extra zkp --group dev
 
       - name: Generate LCOV coverage report
         run: |
           set -euo pipefail
-          uv run pytest -q --cov=src/zkml_emotion --cov-report=lcov:lcov.info --cov-report=term-missing --cov-fail-under=80 | tee "$RUNNER_TEMP/pytest-cov.txt"
+          .venv/bin/pytest -q --cov=src/zkml_emotion --cov-report=lcov:lcov.info --cov-report=term-missing --cov-fail-under=80 | tee "$RUNNER_TEMP/pytest-cov.txt"
           {
             echo "### Python Coverage Summary"
             echo '```text'

@@ -82,3 +82,36 @@ def test_ezkl_backend_end_to_end_prove_verify_and_tamper_rejection(tmp_path: Pat
     assert backend.is_prepared(spec, art_dir) is False
     with pytest.raises(PrivacyBackendError):
         backend.execute(x, spec, art_dir, tmp_path / "job_2")
+
+
+def test_ezkl_backend_rejects_mid_execution_vk_swap_and_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    spec = make_synthetic_head_spec(tmp_path)
+    backend = EZKLBackend(max_zkp_posts=2, timeout_sec=10.0)
+    art_dir = tmp_path / "ezkl_art_swap"
+    backend.prepare(spec, art_dir)
+
+    x = np.full((1, 256), 0.04, dtype=np.float32)
+
+    def swap_vk_prove(**kwargs):
+        (art_dir / "vk.key").write_bytes(b"swapped-vk-mid-job")
+        return ([0.1] * 7, {"sample_idx": 0, "verified": True})
+
+    monkeypatch.setattr(backend, "_prove_single_sample", swap_vk_prove)
+    with pytest.raises(PrivacyBackendError, match="verification key digest changed"):
+        backend.execute(x, spec, art_dir, tmp_path / "job_swap")
+
+    backend.prepare(spec, art_dir)
+    slow_backend = EZKLBackend(max_zkp_posts=2, timeout_sec=0.05)
+
+    def slow_prove(**kwargs):
+        time.sleep(0.25)
+        return ([0.1] * 7, {"sample_idx": 0, "verified": True})
+
+    monkeypatch.setattr(slow_backend, "_prove_single_sample", slow_prove)
+    with pytest.raises(PrivacyBackendError, match="timeout budget"):
+        slow_backend.execute(x, spec, art_dir, tmp_path / "job_slow")

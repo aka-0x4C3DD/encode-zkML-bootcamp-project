@@ -80,7 +80,13 @@ class BlueskyClient:
             if not query.strip():
                 continue
             target = fetch_budget if idx == 0 else per_query
-            batch = self._search_single_query(client, query, min(target, 100))
+            try:
+                batch = self._search_single_query(client, query, min(target, 100))
+            except ExternalServiceError:
+                if idx == 0 or not deduped:
+                    raise
+                logger.warning("Fallback Bluesky query failed; preserving collected posts.")
+                continue
             for item in batch:
                 if item.text not in seen_texts:
                     seen_texts.add(item.text)

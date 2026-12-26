@@ -28,22 +28,22 @@ jobs:
           enable-cache: true
 
       - name: Install dependencies
-        run: uv sync --frozen --extra fhe --extra zkp --group dev
+        run: uv sync --frozen --no-build --extra fhe --extra zkp --group dev
 
       - name: Verify upstream & SSOT parity
         run: ./scripts/check-upstream-drift.sh --offline
 
       - name: Run Ruff lint checks
-        run: uv run ruff check src tests scripts run_web_app.py
+        run: .venv/bin/ruff check src tests scripts run_web_app.py
 
       - name: Run Mypy type checks
-        run: uv run mypy src
+        run: .venv/bin/mypy src
 
       - name: Run Bandit security scan
-        run: uv run bandit -q -r src
+        run: .venv/bin/bandit -q -r src
 
       - name: Run pip-audit vulnerability check
-        run: uv run pip-audit
+        run: .venv/bin/pip-audit
 
       - name: Run offline test suite with coverage gate
-        run: uv run pytest -q --cov=src/zkml_emotion --cov-report=term-missing --cov-fail-under=80
+        run: .venv/bin/pytest -q --cov=src/zkml_emotion --cov-report=term-missing --cov-fail-under=80

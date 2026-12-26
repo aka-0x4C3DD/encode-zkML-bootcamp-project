@@ -99,7 +99,12 @@ def build_parser() -> argparse.ArgumentParser:
     analyze_p.add_argument("--limit", type=int, default=20, help="Max posts to analyze.")
     analyze_p.add_argument("--backend", choices=["fhe", "zkp", "mock_zk", "plaintext"])
     analyze_p.add_argument("--username", help="Optional Bluesky handle/email.")
-    analyze_p.add_argument("--password", type=str, help=argparse.SUPPRESS)
+    analyze_p.add_argument(
+        "--password",
+        type=str,
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
+    )
     analyze_p.add_argument(
         "--prompt-password",
         action="store_true",
@@ -119,7 +124,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--limit", type=int, default=20, help=argparse.SUPPRESS)
     parser.add_argument("--backend", choices=["fhe", "zkp", "mock_zk", "plaintext"], default=None)
     parser.add_argument("--username", type=str, help=argparse.SUPPRESS)
-    parser.add_argument("--password", type=str, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--password",
+        dest="legacy_password",
+        type=str,
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
+    )
     parser.add_argument("--prompt-password", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--visualize", action="store_true", help=argparse.SUPPRESS)
     return parser
@@ -134,7 +145,10 @@ def main(
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
 
-    if getattr(args, "password", None):
+    if (
+        getattr(args, "password", None) is not None
+        or getattr(args, "legacy_password", None) is not None
+    ):
         print(
             "Error: --password CLI flag is disabled for security. "
             "Set ZKML_BLUESKY_APP_PASSWORD or pass --prompt-password.",

@@ -117,8 +117,8 @@ def analyze_v1() -> tuple[Response, int]:
     """Validate request and submit bounded async emotion-analysis job."""
     try:
         req = AnalyzeRequest.model_validate(_extract_payload())
-    except PydanticValidationError as exc:
-        return jsonify({"error": exc.errors()[0].get("msg", "Invalid request payload.")}), 400
+    except PydanticValidationError:
+        return jsonify({"error": "Invalid analysis request payload."}), 400
 
     state = _state()
     service = state.get_service()
@@ -140,8 +140,9 @@ def analyze_v1() -> tuple[Response, int]:
                 )
             )
         )
-    except JobQueueFullError as exc:
-        return jsonify({"error": str(exc)}), 429
+    except JobQueueFullError:
+        logger.warning("Async analysis submission rejected: queue full")
+        return jsonify({"error": "Analysis queue is full. Please retry shortly."}), 429
 
     session["last_job_id"] = job.job_id
     return (
@@ -174,6 +175,7 @@ def get_job(job_id: str) -> tuple[Response, int]:
     }
     if record.status == "completed":
         payload["result"] = record.result
+        _store_last_privacy((record.result or {}).get("privacy"))
     elif record.status == "failed":
         payload["error"] = record.error or "Analysis failed."
     return jsonify(payload), 200
@@ -208,15 +210,17 @@ def fhe_classify() -> tuple[Response, int]:
         req = SplitClientFHERequest.model_validate(_extract_payload())
         pub_ctx = decode_strict_b64(req.public_context_b64, "public_context_b64")
         enc_features = decode_strict_b64(req.encrypted_features_b64, "encrypted_features_b64")
-    except (PydanticValidationError, ValidationError) as exc:
-        msg = exc.errors()[0]["msg"] if isinstance(exc, PydanticValidationError) else str(exc)
-        return jsonify({"error": msg}), 400
+    except PydanticValidationError:
+        return jsonify({"error": "Invalid split-client FHE request payload."}), 400
+    except ValidationError:
+        return jsonify({"error": "Invalid base64 payload encoding."}), 400
 
     service = _state().get_service()
     try:
         enc_logits = service.evaluate_split_client_fhe(pub_ctx, enc_features)
     except PrivacyBackendError as exc:
-        return jsonify({"error": str(exc)}), 400
+        logger.warning("Split-client FHE request rejected: %s", type(exc).__name__)
+        return jsonify({"error": "Split-client FHE evaluation rejected."}), 400
 
     return (
         jsonify(
@@ -250,8 +254,8 @@ def analyze_legacy() -> tuple[Response, int]:
     """Backward-compatible synchronous /analyze endpoint backed by AnalysisService."""
     try:
         req = AnalyzeRequest.model_validate(_extract_payload())
-    except PydanticValidationError as exc:
-        return jsonify({"error": exc.errors()[0].get("msg", "Invalid request.")}), 400
+    except PydanticValidationError:
+        return jsonify({"error": "Invalid analysis request payload."}), 400
 
     service = _state().get_service()
     creds = (req.username, req.password) if req.username and req.password else None
@@ -304,23 +308,30 @@ def _execute_sync_analysis(
             backend_mode=req.privacy_backend,
             credentials=creds,
         )
-    except ValidationError as exc:
-        return jsonify({"error": str(exc)}), 400
+    except ValidationError:
+        return jsonify({"error": "Invalid analysis request."}), 400
     except AuthenticationError:
         return jsonify({"error": "Failed to authenticate with Bluesky."}), 401
     except ExternalServiceError:
         return jsonify({"error": "Unable to retrieve posts from Bluesky right now."}), 502
     except PrivacyBackendError as exc:
-        return jsonify({"error": str(exc)}), 422
+        logger.warning("Sync analysis privacy backend failure: %s", type(exc).__name__)
+        return jsonify({"error": "Privacy backend execution failed."}), 422
 
     if result.post_count == 0:
         return jsonify({"error": "No posts found for the given question."}), 404
 
     payload = result_to_dict(result)
-    session["last_privacy"] = {
-        "mode": result.privacy.get("mode"),
-        "verified": bool(result.privacy.get("verified")),
-        "is_mock": bool(result.privacy.get("is_mock")),
-        "privacy_boundary": result.privacy.get("privacy_boundary"),
-    }
+    _store_last_privacy(result.privacy)
     return jsonify(payload), 200
+
+
+def _store_last_privacy(privacy: dict[str, Any] | None) -> None:
+    """Persist verified/mock privacy summary flags in the current Flask session."""
+    priv = privacy or {}
+    session["last_privacy"] = {
+        "mode": priv.get("mode"),
+        "verified": bool(priv.get("verified")),
+        "is_mock": bool(priv.get("is_mock")),
+        "privacy_boundary": priv.get("privacy_boundary"),
+    }

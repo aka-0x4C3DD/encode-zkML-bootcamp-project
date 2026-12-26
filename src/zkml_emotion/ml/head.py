@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,7 @@ import numpy as np
 
 from zkml_emotion.domain.exceptions import ModelLoadError
 from zkml_emotion.domain.models import ClassificationHeadSpec
-from zkml_emotion.io_safe import write_json_artifact
+from zkml_emotion.io_safe import write_bytes_artifact, write_json_artifact
 
 
 def compute_file_sha256(path: Path) -> str:
@@ -119,8 +120,6 @@ def save_head_spec_to_npz(
 ) -> str:
     """Persist a ClassificationHeadSpec atomically to .npz (no pickle) and .json manifest."""
     _validate_head_shapes(spec)
-    npz_path.parent.mkdir(parents=True, exist_ok=True)
-    manifest_path.parent.mkdir(parents=True, exist_ok=True)
 
     arrays: dict[str, np.ndarray] = {
         "w1": np.asarray(spec.w1, dtype=np.float32),
@@ -130,8 +129,10 @@ def save_head_spec_to_npz(
         arrays["w2"] = np.asarray(spec.w2, dtype=np.float32)
         arrays["b2"] = np.asarray(spec.b2, dtype=np.float32)
 
-    np.savez(npz_path, **arrays)  # type: ignore[arg-type]
-    digest = compute_file_sha256(npz_path)
+    buf = io.BytesIO()
+    np.savez(buf, **arrays)  # type: ignore[arg-type]
+    contained_npz = write_bytes_artifact(npz_path.parent, npz_path.name, buf.getvalue())
+    digest = compute_file_sha256(contained_npz)
 
     payload: dict[str, Any] = {
         "profile_name": spec.profile_name,

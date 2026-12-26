@@ -1,4 +1,5 @@
 import ast
+import stat
 from pathlib import Path
 
 import numpy as np
@@ -79,6 +80,8 @@ def test_tenseal_backend_prepares_executes_and_fails_closed_on_tamper(tmp_path: 
     readiness = backend.prepare(spec, art_dir)
     assert readiness.prepared is True
     assert backend.is_prepared(spec, art_dir) is True
+    keyring_path = art_dir / "client_keyring_context.ts"
+    assert stat.S_IMODE(keyring_path.stat().st_mode) == 0o600
 
     rng = np.random.default_rng(seed=9)
     features = rng.normal(0.0, 0.1, size=(2, 256)).astype(np.float32)
@@ -89,6 +92,15 @@ def test_tenseal_backend_prepares_executes_and_fails_closed_on_tamper(tmp_path: 
     assert res.is_mock is False
     assert res.metadata["evaluator_context_is_private"] is False
     assert float(np.max(np.abs(res.logits - expected))) < 1e-3
+
+    # Tampering with secret keyring invalidates SHA-256 manifest & cache key
+    saved_keyring = keyring_path.read_bytes()
+    keyring_path.write_bytes(b"tampered-secret-context")
+    assert backend.is_prepared(spec, art_dir) is False
+    with pytest.raises(PrivacyBackendError):
+        backend.execute(features, spec, art_dir, job_dir)
+    keyring_path.write_bytes(saved_keyring)
+    assert backend.is_prepared(spec, art_dir) is True
 
     (art_dir / "public_context.ts").write_bytes(b"corrupted")
     assert backend.is_prepared(spec, art_dir) is False

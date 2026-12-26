@@ -13,7 +13,7 @@ from onnx import TensorProto, helper, numpy_helper
 
 from zkml_emotion.domain.exceptions import ModelLoadError
 from zkml_emotion.domain.models import ClassificationHeadSpec
-from zkml_emotion.io_safe import write_json_artifact
+from zkml_emotion.io_safe import resolve_contained_path, write_bytes_artifact, write_json_artifact
 from zkml_emotion.ml.head import compute_file_sha256, forward_head
 
 
@@ -37,9 +37,9 @@ def export_head_to_onnx(
     opset_version: int = 14,
 ) -> ExportedHeadOnnx:
     """Export ClassificationHeadSpec as fixed [1, input_dim] -> [1, output_dim] ONNX."""
-    onnx_path = Path(onnx_path).resolve()
-    onnx_path.parent.mkdir(parents=True, exist_ok=True)
-    manifest_path = onnx_path.with_suffix(".onnx.json")
+    onnx_path = resolve_contained_path(onnx_path.parent, onnx_path.name, create_base=True)
+    manifest_name = onnx_path.with_suffix(".onnx.json").name
+    manifest_path = resolve_contained_path(onnx_path.parent, manifest_name, create_base=True)
 
     input_name = "input_0"
     output_name = "logits"
@@ -96,7 +96,7 @@ def export_head_to_onnx(
     )
     model.ir_version = 8
     onnx.checker.check_model(model)
-    onnx.save(model, str(onnx_path))
+    onnx_path = write_bytes_artifact(onnx_path.parent, onnx_path.name, model.SerializeToString())
 
     max_abs_diff = verify_head_onnx(spec, onnx_path, input_name=input_name, output_name=output_name)
     onnx_sha = compute_file_sha256(onnx_path)

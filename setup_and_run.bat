@@ -13,40 +13,40 @@ call :log "SYSTEM" "zkML Emotion Analysis Setup (Windows)"
 call :log "SYSTEM" "==================================================="
 
 where uv >nul 2>&1
-if %ERRORLEVEL% equ 0 (
+if !ERRORLEVEL! equ 0 (
     call :log "SYSTEM" "Syncing environment via uv..."
-    uv sync --extra fhe --extra zkp >> "%LOG_FILE%" 2>&1
-    call :handle_error %ERRORLEVEL% "uv sync failed." "Verify Python >=3.11,<3.14 is available."
+    uv sync --frozen --no-build --extra fhe --extra zkp >> "%LOG_FILE%" 2>&1
+    call :handle_error !ERRORLEVEL! "uv sync failed." "Verify Python >=3.11,<3.14 is available." || exit /b !ERRORLEVEL!
     set "PYTHON_BIN=.venv\Scripts\python.exe"
 ) else (
     where python >nul 2>&1
-    call :handle_error %ERRORLEVEL% "Python was not found on PATH." "Install Python 3.11-3.13 or uv."
+    call :handle_error !ERRORLEVEL! "Python was not found on PATH." "Install Python 3.11-3.13 or uv." || exit /b !ERRORLEVEL!
     if not exist ".venv" (
         call :log "SYSTEM" "Creating virtual environment in .venv..."
         python -m venv .venv >> "%LOG_FILE%" 2>&1
-        call :handle_error %ERRORLEVEL% "Failed to create .venv." "Ensure Python venv support is installed."
+        call :handle_error !ERRORLEVEL! "Failed to create .venv." "Ensure Python venv support is installed." || exit /b !ERRORLEVEL!
     )
     set "PYTHON_BIN=.venv\Scripts\python.exe"
-    call :log "SYSTEM" "Installing package and extras [fhe,zkp]..."
-    "%PYTHON_BIN%" -m pip install --upgrade pip >> "%LOG_FILE%" 2>&1
-    "%PYTHON_BIN%" -m pip install -e ".[fhe,zkp]" >> "%LOG_FILE%" 2>&1
-    call :handle_error %ERRORLEVEL% "Package installation failed." "Check %LOG_FILE% for pip output."
+    call :log "SYSTEM" "Installing hash-verified wheels [fhe,zkp]..."
+    "!PYTHON_BIN!" -m pip install --only-binary :all: --require-hashes -r requirements.txt >> "%LOG_FILE%" 2>&1
+    call :handle_error !ERRORLEVEL! "Package installation failed." "Check %LOG_FILE% for pip output." || exit /b !ERRORLEVEL!
+    set "PYTHONPATH=%~dp0src;%PYTHONPATH%"
 )
 
 call :log "SYSTEM" "Exporting head ONNX artifact..."
 "%PYTHON_BIN%" -m zkml_emotion.cli export-model >> "%LOG_FILE%" 2>&1
-call :handle_error %ERRORLEVEL% "Model export failed." "Check %LOG_FILE%."
+call :handle_error !ERRORLEVEL! "Model export failed." "Check %LOG_FILE%." || exit /b !ERRORLEVEL!
 
 "%PYTHON_BIN%" -m zkml_emotion.cli prepare-backend --check >nul 2>&1
-if %ERRORLEVEL% neq 0 (
+if !ERRORLEVEL! neq 0 (
     call :log "SYSTEM" "Preparing active privacy backend..."
     "%PYTHON_BIN%" -m zkml_emotion.cli prepare-backend >> "%LOG_FILE%" 2>&1
-    call :handle_error %ERRORLEVEL% "Backend preparation failed." "Check %LOG_FILE%."
+    call :handle_error !ERRORLEVEL! "Backend preparation failed." "Check %LOG_FILE%." || exit /b !ERRORLEVEL!
 ) else (
     call :log "SYSTEM" "Privacy backend already prepared."
 )
 
-call :log "SUCCESS" "Starting web application on http://127.0.0.1:5000"
+call :log "SUCCESS" "Starting web application bound to 127.0.0.1:5000"
 "%PYTHON_BIN%" run_web_app.py
 set "APP_EXIT=%ERRORLEVEL%"
 if %APP_EXIT% neq 0 (

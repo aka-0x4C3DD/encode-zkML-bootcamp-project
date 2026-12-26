@@ -105,3 +105,28 @@ def test_auth_failure_never_logs_credentials(caplog: pytest.LogCaptureFixture) -
             )
     assert secret_input not in caplog.text
     assert "alice.bsky.social" not in caplog.text
+
+
+def test_fallback_query_failure_preserves_primary_posts() -> None:
+    class _PartialFeed:
+        def search_posts(self, params: dict, timeout: float = 10.0):
+            if params["q"] == "primary":
+                return SimpleNamespace(
+                    posts=[
+                        SimpleNamespace(
+                            uri="at://post/primary/1",
+                            record=SimpleNamespace(text="Primary post", created_at="2026-01-01"),
+                        )
+                    ]
+                )
+            raise TimeoutError("fallback outage")
+
+    fake_client = SimpleNamespace(app=SimpleNamespace(bsky=SimpleNamespace(feed=_PartialFeed())))
+    client = BlueskyClient(client_factory=lambda **_: fake_client, max_retries=0)
+    plan = QueryPlan(
+        original_question="primary topic",
+        primary_query="primary",
+        fallback_queries=("secondary",),
+    )
+    posts = client.search(plan, limit=5)
+    assert [post.text for post in posts] == ["Primary post"]
