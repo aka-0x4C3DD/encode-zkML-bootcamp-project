@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import itertools
 import logging
 import os
 import secrets
@@ -10,6 +9,7 @@ import sys
 from pathlib import Path
 from typing import Literal
 
+from packaging.version import InvalidVersion, Version
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -110,17 +110,17 @@ class Settings(BaseSettings):
         return secrets.token_hex(32)
 
 
-def _parse_leading_triplet(version_str: str) -> tuple[int, int, int]:
-    """Parse the leading three integer version components cleanly."""
-    parts: list[int] = []
-    for segment in version_str.split(".")[:3]:
-        prefix = "".join(itertools.takewhile(str.isdigit, segment))
-        if not prefix:
-            break
-        parts.append(int(prefix))
-    while len(parts) < 3:
-        parts.append(0)
-    return (parts[0], parts[1], parts[2])
+def _parse_numpy_version(version_str: str) -> tuple[int, int, int]:
+    """Parse and validate NumPy PEP 440 version against the 2.5.5 security floor."""
+    try:
+        parsed = Version(version_str)
+    except InvalidVersion as exc:
+        raise RuntimeError(f"Invalid NumPy version {version_str!r}.") from exc
+    if parsed < Version("2.5.5"):
+        raise RuntimeError(
+            f"Unsupported NumPy version {version_str!r}; requires NumPy >= 2.5.5."
+        )
+    return (parsed.major, parsed.minor, parsed.micro)
 
 
 def verify_runtime_compatibility() -> tuple[tuple[int, int, int], tuple[int, int, int]]:
@@ -132,9 +132,5 @@ def verify_runtime_compatibility() -> tuple[tuple[int, int, int], tuple[int, int
         )
     import numpy as np
 
-    np_ver = _parse_leading_triplet(str(np.__version__))
-    if np_ver < (2, 5, 5):
-        raise RuntimeError(
-            f"Unsupported NumPy version {np_ver}; requires NumPy >= (2, 5, 5)."
-        )
+    np_ver = _parse_numpy_version(str(np.__version__))
     return py_ver, np_ver

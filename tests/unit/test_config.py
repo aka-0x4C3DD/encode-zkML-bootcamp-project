@@ -8,9 +8,10 @@ from pathlib import Path
 import numpy as np
 import onnxruntime as ort
 import pytest
+from packaging.version import Version
 from tests.conftest import make_synthetic_head_spec
 
-from zkml_emotion.config import Settings, _parse_leading_triplet, verify_runtime_compatibility
+from zkml_emotion.config import Settings, _parse_numpy_version, verify_runtime_compatibility
 from zkml_emotion.domain.exceptions import ConfigurationError
 from zkml_emotion.io_safe import (
     resolve_contained_dir,
@@ -96,7 +97,7 @@ def test_python_and_numpy_abi_compatibility_across_backends(tmp_path: Path) -> N
     lock_data = tomllib.loads((repo_root / "uv.lock").read_text(encoding="utf-8"))
     numpy_pkgs = [p for p in lock_data.get("package", []) if p.get("name") == "numpy"]
     assert numpy_pkgs and all(
-        _parse_leading_triplet(str(pkg["version"])) >= (2, 5, 5) for pkg in numpy_pkgs
+        Version(str(pkg["version"])) >= Version("2.5.5") for pkg in numpy_pkgs
     )
 
     spec = make_synthetic_head_spec(tmp_path)
@@ -140,14 +141,17 @@ def test_python_and_numpy_abi_compatibility_across_backends(tmp_path: Path) -> N
 def test_verify_runtime_compatibility_rejects_unsupported_versions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert _parse_leading_triplet("2.5.5rc1") == (2, 5, 5)
-    assert _parse_leading_triplet("2.5") == (2, 5, 0)
+    assert _parse_numpy_version("2.5.5") == (2, 5, 5)
+    assert _parse_numpy_version("2.6.0") == (2, 6, 0)
+    assert _parse_numpy_version("2.5.5+cpu") == (2, 5, 5)
+    assert _parse_numpy_version("2.6.0rc1") == (2, 6, 0)
 
     monkeypatch.setattr(sys, "version_info", (3, 11, 9, "final", 0))
     with pytest.raises(RuntimeError, match="Unsupported Python runtime"):
         verify_runtime_compatibility()
 
     monkeypatch.undo()
-    monkeypatch.setattr(np, "__version__", "2.4.6+cpu")
-    with pytest.raises(RuntimeError, match="Unsupported NumPy version"):
-        verify_runtime_compatibility()
+    for bad_ver in ("2.4.6+cpu", "2.5.5rc1", "2.5.5.dev0", "not-a-version"):
+        monkeypatch.setattr(np, "__version__", bad_ver)
+        with pytest.raises(RuntimeError, match="NumPy version"):
+            verify_runtime_compatibility()
