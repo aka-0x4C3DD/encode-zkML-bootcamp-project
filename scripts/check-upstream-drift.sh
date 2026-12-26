@@ -31,8 +31,8 @@ if ! grep -Fq "target-version = \"py${PY_NODOT}\"" pyproject.toml; then
   exit 1
 fi
 
-if ! grep -Fq 'requires-python = ">=3.12,<3.14"' pyproject.toml; then
-  echo "ERROR: pyproject.toml requires-python must be >=3.12,<3.14." >&2
+if ! grep -Fq 'requires-python = ">=3.12,<3.15"' pyproject.toml; then
+  echo "ERROR: pyproject.toml requires-python must be >=3.12,<3.15." >&2
   exit 1
 fi
 
