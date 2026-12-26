@@ -100,7 +100,9 @@ def test_async_job_lifecycle_legacy_shims_and_auth_test(tmp_path: Path) -> None:
         headers=headers,
     )
     assert queued.status_code == 202
-    poll_url = queued.get_json()["poll_url"]
+    queued_json = queued.get_json()
+    poll_url = queued_json["poll_url"]
+    job_id = queued_json["job_id"]
 
     final = None
     for _ in range(40):
@@ -120,6 +122,19 @@ def test_async_job_lifecycle_legacy_shims_and_auth_test(tmp_path: Path) -> None:
     assert res["privacy"]["verified"] is False
     assert any("<img src=x onerror=alert(1)>" in post for post in res["sample_posts"])
     assert client.get("/api/v1/jobs/nonexistent-id").status_code == 404
+
+    status_post = client.post("/api/v1/jobs/status", json={"job_id": job_id}, headers=headers)
+    assert status_post.status_code == 200
+    assert status_post.get_json()["status"] == "completed"
+    assert (
+        client.post("/api/v1/jobs/status", json={"job_id": "bad/id"}, headers=headers).status_code
+        == 400
+    )
+    assert (
+        client.post("/api/v1/jobs/status", json={"job_id": "0" * 32}, headers=headers).status_code
+        == 404
+    )
+    assert client.post("/api/v1/jobs/status", json={"job_id": job_id}).status_code == 400
 
     async_proof = client.post("/generate_proof", headers=headers)
     assert async_proof.status_code == 200

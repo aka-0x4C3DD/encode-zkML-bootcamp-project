@@ -31,6 +31,7 @@ from zkml_emotion.web import WebRuntimeState
 from zkml_emotion.web.schemas import (
     AnalyzeRequest,
     AuthTestRequest,
+    JobStatusRequest,
     SplitClientFHERequest,
     decode_strict_b64,
 )
@@ -159,9 +160,8 @@ def analyze_v1() -> tuple[Response, int]:
     )
 
 
-@web_bp.route("/api/v1/jobs/<job_id>", methods=["GET"])
-def get_job(job_id: str) -> tuple[Response, int]:
-    """Return status, progress, and completed result for an async analysis job."""
+def _render_job_status(job_id: str) -> tuple[Response, int]:
+    """Build the JSON status response for an async analysis job."""
     runner = _state().get_job_runner()
     record = runner.get(job_id)
     if record is None:
@@ -179,6 +179,22 @@ def get_job(job_id: str) -> tuple[Response, int]:
     elif record.status == "failed":
         payload["error"] = record.error or "Analysis failed."
     return jsonify(payload), 200
+
+
+@web_bp.route("/api/v1/jobs/<job_id>", methods=["GET"])
+def get_job(job_id: str) -> tuple[Response, int]:
+    """Return status, progress, and completed result for an async analysis job."""
+    return _render_job_status(job_id)
+
+
+@web_bp.route("/api/v1/jobs/status", methods=["POST"])
+def get_job_status() -> tuple[Response, int]:
+    """Return async job status via constant URL and validated JSON body."""
+    try:
+        req = JobStatusRequest.model_validate(_extract_payload())
+    except PydanticValidationError:
+        return jsonify({"error": "Invalid job identifier."}), 400
+    return _render_job_status(req.job_id)
 
 
 @web_bp.route("/api/v1/fhe/public-info", methods=["GET"])

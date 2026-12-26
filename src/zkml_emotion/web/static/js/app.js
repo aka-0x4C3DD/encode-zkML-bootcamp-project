@@ -145,9 +145,14 @@ function parseRetryAfterMs(headerVal, rateLimitErrors) {
 
 async function fetchJobSnapshot(jobId, signal) {
     const safeId = extractSafeJobId(jobId, "");
-    const encodedId = encodeURIComponent(safeId);
-    const resp = await fetch(`/api/v1/jobs/${encodedId}`, {
-        headers: { Accept: "application/json" },
+    const resp = await fetch("/api/v1/jobs/status", {
+        method: "POST",
+        headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+            "X-CSRFToken": getCsrfToken(),
+        },
+        body: JSON.stringify({ job_id: safeId }),
         signal,
     });
     const retryAfter = resp.headers ? resp.headers.get("Retry-After") : null;

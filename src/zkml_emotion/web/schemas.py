@@ -69,6 +69,12 @@ class SplitClientFHERequest(BaseModel):
     encrypted_features_b64: str = Field(min_length=8, max_length=MAX_FHE_B64_CHARS)
 
 
+class JobStatusRequest(BaseModel):
+    """Validated schema for constant-URL async job status polling."""
+
+    job_id: str = Field(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+
+
 def decode_strict_b64(encoded: str, field_name: str) -> bytes:
     """Decode base64 strictly without ignoring invalid characters."""
     try:
