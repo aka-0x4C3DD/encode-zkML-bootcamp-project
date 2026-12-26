@@ -16,11 +16,11 @@ where uv >nul 2>&1
 if !ERRORLEVEL! equ 0 (
     call :log "SYSTEM" "Syncing environment via uv..."
     uv sync --frozen --no-build --extra fhe --extra zkp >> "%LOG_FILE%" 2>&1
-    call :handle_error !ERRORLEVEL! "uv sync failed." "Verify Python >=3.11,<3.14 is available." || exit /b !ERRORLEVEL!
+    call :handle_error !ERRORLEVEL! "uv sync failed." "Verify Python >=3.12,<3.14 is available." || exit /b !ERRORLEVEL!
     set "PYTHON_BIN=.venv\Scripts\python.exe"
 ) else (
     where python >nul 2>&1
-    call :handle_error !ERRORLEVEL! "Python was not found on PATH." "Install Python 3.11-3.13 or uv." || exit /b !ERRORLEVEL!
+    call :handle_error !ERRORLEVEL! "Python was not found on PATH." "Install Python 3.12-3.13 or uv." || exit /b !ERRORLEVEL!
     if not exist ".venv" (
         call :log "SYSTEM" "Creating virtual environment in .venv..."
         python -m venv .venv >> "%LOG_FILE%" 2>&1

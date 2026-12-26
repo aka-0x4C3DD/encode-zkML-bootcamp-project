@@ -54,7 +54,7 @@ User Question ─▶ BlueskyQueryBuilder (0 MB deterministic BM25 query)
 
 ## Quick Start
 
-### Using `uv` (Recommended, Python `>=3.11,<3.14`)
+### Using `uv` (Recommended, Python `>=3.12,<3.14`)
 
 ```bash
 # 1. Sync environment with FHE + ZKP backends
