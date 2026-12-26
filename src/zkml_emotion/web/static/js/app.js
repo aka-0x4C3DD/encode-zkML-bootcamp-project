@@ -85,12 +85,34 @@ async function postJson(url, payload) {
     return { ok: response.ok, status: response.status, data };
 }
 
-function sleepMs(ms) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+function isAborted(signal) {
+    return Boolean(signal && signal.aborted);
 }
 
-async function fetchJobSnapshot(pollUrl) {
-    const resp = await fetch(pollUrl, { headers: { Accept: "application/json" } });
+function sleepMs(ms, signal) {
+    if (isAborted(signal)) {
+        return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+        const timer = setTimeout(onDone, ms);
+        function onDone() {
+            if (signal) {
+                signal.removeEventListener("abort", onAbort);
+            }
+            resolve();
+        }
+        function onAbort() {
+            clearTimeout(timer);
+            resolve();
+        }
+        if (signal) {
+            signal.addEventListener("abort", onAbort, { once: true });
+        }
+    });
+}
+
+async function fetchJobSnapshot(pollUrl, signal) {
+    const resp = await fetch(pollUrl, { headers: { Accept: "application/json" }, signal });
     const data = await resp.json().catch(() => ({}));
     return { resp, data };
 }
@@ -115,16 +137,19 @@ function applyPollSnapshot(snapshot) {
     return { done: false, result: null };
 }
 
-async function pollOnce(pollUrl, transientErrors) {
+async function pollOnce(pollUrl, transientErrors, signal) {
     let snapshot;
     try {
-        snapshot = await fetchJobSnapshot(pollUrl);
+        snapshot = await fetchJobSnapshot(pollUrl, signal);
     } catch (_err) {
+        if (isAborted(signal)) {
+            return { cancelled: true, done: false, result: null, transientErrors, retry: false };
+        }
         const nextErrors = transientErrors + 1;
         if (nextErrors > JOB_POLL_MAX_TRANSIENT_ERRORS) {
             throw new Error("Network error while polling analysis job.");
         }
-        return { done: false, result: null, transientErrors: nextErrors, retry: true };
+        return { cancelled: false, done: false, result: null, transientErrors: nextErrors, retry: true };
     }
     if (!snapshot.resp.ok) {
         const nextErrors = handlePollHttpError(
@@ -132,10 +157,10 @@ async function pollOnce(pollUrl, transientErrors) {
             snapshot.data.error,
             transientErrors
         );
-        return { done: false, result: null, transientErrors: nextErrors, retry: true };
+        return { cancelled: false, done: false, result: null, transientErrors: nextErrors, retry: true };
     }
     const outcome = applyPollSnapshot(snapshot);
-    return { done: outcome.done, result: outcome.result, transientErrors: 0, retry: false };
+    return { cancelled: false, done: outcome.done, result: outcome.result, transientErrors: 0, retry: false };
 }
 
 function computePollDelayMs(step, elapsed) {
@@ -144,27 +169,39 @@ function computePollDelayMs(step, elapsed) {
         : JOB_POLL_BASE_INTERVAL_MS;
 }
 
-async function pollJob(pollUrl) {
+async function runPollLoop(pollUrl, signal) {
     const startedAt = Date.now();
     let transientErrors = 0;
 
-    try {
-        while ((Date.now() - startedAt) < JOB_POLL_DEADLINE_MS) {
-            const step = await pollOnce(pollUrl, transientErrors);
-            transientErrors = step.transientErrors;
-            if (step.done) {
-                return { ok: true, result: step.result };
-            }
-            await sleepMs(computePollDelayMs(step, Date.now() - startedAt));
+    while ((Date.now() - startedAt) < JOB_POLL_DEADLINE_MS) {
+        if (isAborted(signal)) {
+            return { ok: false, cancelled: true, canResume: false, message: "" };
         }
-        return {
-            ok: false,
-            canResume: true,
-            message: "Analysis is still running on the server; click 'Resume polling' to continue waiting.",
-        };
+        const step = await pollOnce(pollUrl, transientErrors, signal);
+        if (step.cancelled) {
+            return { ok: false, cancelled: true, canResume: false, message: "" };
+        }
+        if (step.done) {
+            return { ok: true, cancelled: false, result: step.result };
+        }
+        transientErrors = step.transientErrors;
+        await sleepMs(computePollDelayMs(step, Date.now() - startedAt), signal);
+    }
+    return {
+        ok: false,
+        cancelled: false,
+        canResume: true,
+        message: "Analysis is still running on the server; click 'Resume polling' to continue waiting.",
+    };
+}
+
+async function pollJob(pollUrl, signal) {
+    try {
+        return await runPollLoop(pollUrl, signal);
     } catch (err) {
         return {
             ok: false,
+            cancelled: false,
             canResume: false,
             message: err instanceof Error ? err.message : "Analysis failed.",
         };
@@ -388,44 +425,68 @@ document.addEventListener("DOMContentLoaded", () => {
     const submitBtn = document.getElementById("submitBtn");
     const testAuthBtn = document.getElementById("testAuth");
 
-    let activePollUrl = null;
+    let pollGeneration = 0;
+    let activePollController = null;
 
-    function renderPollFailure(outcome) {
+    function abortActivePoll() {
+        pollGeneration += 1;
+        if (activePollController) {
+            activePollController.abort();
+            activePollController = null;
+        }
+    }
+
+    function renderPollFailure(outcome, pollUrl) {
+        if (outcome.cancelled) {
+            return;
+        }
         const msg = outcome.message || "Analysis failed.";
-        if (outcome.canResume && activePollUrl) {
-            const resumeUrl = activePollUrl;
+        if (outcome.canResume && pollUrl) {
             showAlert(msg, "warning", () => {
-                void runPollLifecycle(resumeUrl);
+                void runPollLifecycle(pollUrl);
             });
             return;
         }
-        activePollUrl = null;
         showAlert(msg, "danger");
     }
 
+    function handlePollOutcome(outcome, pollUrl) {
+        if (!outcome.ok) {
+            renderPollFailure(outcome, pollUrl);
+            return;
+        }
+        if (!outcome.result || !outcome.result.post_count) {
+            showAlert("No matching Bluesky posts were found for this query.", "warning");
+            return;
+        }
+        renderResults(outcome.result);
+    }
+
     async function runPollLifecycle(pollUrl) {
+        abortActivePoll();
+        const myGen = pollGeneration;
+        const controller = new AbortController();
+        activePollController = controller;
+
         clearAlert();
-        activePollUrl = pollUrl;
         submitBtn.disabled = true;
         loader.style.display = "block";
         try {
-            const outcome = await pollJob(pollUrl);
-            if (!outcome.ok) {
-                renderPollFailure(outcome);
+            const outcome = await pollJob(pollUrl, controller.signal);
+            if (myGen !== pollGeneration) {
                 return;
             }
-            activePollUrl = null;
-            if (!outcome.result || !outcome.result.post_count) {
-                showAlert("No matching Bluesky posts were found for this query.", "warning");
-                return;
-            }
-            renderResults(outcome.result);
+            handlePollOutcome(outcome, pollUrl);
         } catch (err) {
-            activePollUrl = null;
-            showAlert(err instanceof Error ? err.message : "Analysis failed.", "danger");
+            if (myGen === pollGeneration) {
+                showAlert(err instanceof Error ? err.message : "Analysis failed.", "danger");
+            }
         } finally {
-            submitBtn.disabled = false;
-            loader.style.display = "none";
+            if (myGen === pollGeneration) {
+                activePollController = null;
+                submitBtn.disabled = false;
+                loader.style.display = "none";
+            }
         }
     }
 
@@ -447,6 +508,8 @@ document.addEventListener("DOMContentLoaded", () => {
             password: document.getElementById("password").value || null,
         };
 
+        abortActivePoll();
+        const submitGen = pollGeneration;
         submitBtn.disabled = true;
         loader.style.display = "block";
         document.getElementById("results").style.display = "none";
@@ -454,14 +517,19 @@ document.addEventListener("DOMContentLoaded", () => {
 
         try {
             const { ok, data } = await postJson("/api/v1/analyze", payload);
+            if (submitGen !== pollGeneration) {
+                return;
+            }
             if (!ok) {
                 throw new Error(data.error || "Failed to queue analysis.");
             }
             await runPollLifecycle(data.poll_url);
         } catch (err) {
-            showAlert(err instanceof Error ? err.message : "Analysis failed.", "danger");
-            submitBtn.disabled = false;
-            loader.style.display = "none";
+            if (submitGen === pollGeneration) {
+                showAlert(err instanceof Error ? err.message : "Analysis failed.", "danger");
+                submitBtn.disabled = false;
+                loader.style.display = "none";
+            }
         }
     });
 
