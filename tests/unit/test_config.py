@@ -25,12 +25,14 @@ from zkml_emotion.privacy.fhe_tenseal import FHEClientKeyring, FHEPublicEvaluato
 
 
 def test_production_requires_strong_secret_key(tmp_path: Path) -> None:
+    """Reject weak or short secret keys in production settings."""
     cfg = Settings(env="production", base_dir=tmp_path, secret_key="short")
     with pytest.raises(ConfigurationError):
         cfg.validate_security()
 
 
 def test_production_forbids_flask_debug(tmp_path: Path) -> None:
+    """Forbid enabling Flask debug mode in production settings."""
     cfg = Settings(
         env="production",
         base_dir=tmp_path,
@@ -42,6 +44,7 @@ def test_production_forbids_flask_debug(tmp_path: Path) -> None:
 
 
 def test_runtime_paths_resolve_under_configured_runtime_dir(tmp_path: Path) -> None:
+    """Resolve artifact directories under the configured runtime directory."""
     cfg = Settings(env="testing", base_dir=tmp_path, runtime_dir=tmp_path / "rt")
     assert cfg.resolve_models_dir() == (tmp_path / "rt" / "models").resolve()
     assert cfg.resolve_fhe_dir() == (tmp_path / "rt" / "fhe").resolve()
@@ -51,6 +54,7 @@ def test_runtime_paths_resolve_under_configured_runtime_dir(tmp_path: Path) -> N
 
 
 def test_io_safe_containment_and_private_mode_enforcement(tmp_path: Path) -> None:
+    """Enforce path containment and private file mode bits on artifacts."""
     for bad_name in ("", ".", "..", "../escape.bin", "sub/file.bin", "sub\\file.bin"):
         with pytest.raises(ValueError):
             resolve_contained_path(tmp_path, bad_name)
@@ -73,6 +77,7 @@ def test_io_safe_private_mode_fallback_without_fchmod(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Fallback safely when os.fchmod is unavailable during artifact writes."""
     monkeypatch.delattr(os, "fchmod", raising=False)
     target = write_bytes_artifact(tmp_path, "win_secret.bin", b"win-data", mode=0o600)
     assert target.read_bytes() == b"win-data"
@@ -81,6 +86,7 @@ def test_io_safe_private_mode_fallback_without_fchmod(
 
 
 def test_python_and_numpy_abi_compatibility_across_backends(tmp_path: Path) -> None:
+    """Verify Python, NumPy, ONNX, TenSEAL, and EZKL ABI compatibility."""
     py_ver, np_ver = verify_runtime_compatibility()
     assert py_ver >= (3, 12, 0)
     assert np_ver >= (2, 5, 5)
@@ -141,6 +147,7 @@ def test_python_and_numpy_abi_compatibility_across_backends(tmp_path: Path) -> N
 def test_verify_runtime_compatibility_rejects_unsupported_versions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Reject unsupported Python and NumPy runtime versions."""
     assert _parse_numpy_version("2.5.5") == (2, 5, 5)
     assert _parse_numpy_version("2.6.0") == (2, 6, 0)
     assert _parse_numpy_version("2.5.5+cpu") == (2, 5, 5)
@@ -158,6 +165,7 @@ def test_verify_runtime_compatibility_rejects_unsupported_versions(
 
 
 def test_python_314_ssot_consistency() -> None:
+    """Verify Python 3.14 SSOT parity across config and lockfiles."""
     repo_root = Path(__file__).resolve().parents[2]
     assert (repo_root / ".python-version").read_text(encoding="utf-8").strip() == "3.14"
 
