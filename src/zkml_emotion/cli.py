@@ -20,59 +20,64 @@ from zkml_emotion.services.pipeline import AnalysisService
 logger = logging.getLogger(__name__)
 
 
+_SVG_WIDTH = 760
+_SVG_HEIGHT = 380
+_SVG_CHART_TOP = 56
+_SVG_CHART_BOTTOM = 300
+
+
+def _append_svg_bars(
+    parts: list[str],
+    labels: list[str],
+    values: list[int],
+) -> None:
+    """Append SVG bar rectangles, value counts, and axis labels to parts."""
+    chart_height = _SVG_CHART_BOTTOM - _SVG_CHART_TOP
+    max_val = max(values) if values and max(values) > 0 else 1
+    bar_slot = (_SVG_WIDTH - 80) / max(1, len(labels))
+    bar_width = min(64.0, bar_slot * 0.65)
+    for idx, (label, val) in enumerate(zip(labels, values, strict=True)):
+        bar_h = (val / max_val) * chart_height
+        x = 40 + idx * bar_slot + (bar_slot - bar_width) / 2.0
+        y = _SVG_CHART_BOTTOM - bar_h
+        color = EMOTION_COLORS.get(label, "#A9A9A9")
+        cx = x + bar_width / 2.0
+        parts.extend(
+            [
+                f'<rect x="{x:.1f}" y="{y:.1f}" width="{bar_width:.1f}" '
+                f'height="{bar_h:.1f}" fill="{html.escape(color, quote=True)}" rx="4"/>',
+                f'<text x="{cx:.1f}" y="{y - 6:.1f}" text-anchor="middle" '
+                f'font-family="sans-serif" font-size="12" fill="#212529">{val}</text>',
+                f'<text x="{cx:.1f}" y="{_SVG_CHART_BOTTOM + 20}" text-anchor="middle" '
+                f'font-family="sans-serif" font-size="12" fill="#212529">'
+                f"{html.escape(label, quote=True)}</text>",
+            ]
+        )
+
+
 def visualize_emotions(result: AnalysisResult, output_path: Path) -> Path:
     """Render an XML-escaped SVG bar chart of emotion counts to output_path."""
     output_path = Path(output_path).resolve()
     labels = list(result.emotion_counts.keys())
     values = [int(result.emotion_counts[lbl]) for lbl in labels]
-    max_val = max(values) if values and max(values) > 0 else 1
-
-    width = 760
-    height = 380
-    chart_top = 56
-    chart_bottom = 300
-    chart_height = chart_bottom - chart_top
-    bar_slot = (width - 80) / max(1, len(labels))
-    bar_width = min(64.0, bar_slot * 0.65)
-
     title_raw = (
         f"Emotion Analysis ({result.privacy.get('mode')}, "
         f"verified={result.privacy.get('verified')})"
     )
     subtitle_raw = f"Overall: {result.overall_emotion} | Profile: {result.classifier_profile}"
-
     parts = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
-        f'viewBox="0 0 {width} {height}" role="img" aria-label="Emotion analysis chart">',
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{_SVG_WIDTH}" height="{_SVG_HEIGHT}" '
+        f'viewBox="0 0 {_SVG_WIDTH} {_SVG_HEIGHT}" role="img" aria-label="Emotion analysis chart">',
         '<rect width="100%" height="100%" fill="#ffffff"/>',
-        f'<text x="{width // 2}" y="30" text-anchor="middle" '
+        f'<text x="{_SVG_WIDTH // 2}" y="30" text-anchor="middle" '
         f'font-family="sans-serif" font-size="18" font-weight="bold" fill="#212529">'
         f"{html.escape(title_raw, quote=True)}</text>",
-        f'<line x1="40" y1="{chart_bottom}" x2="{width - 40}" y2="{chart_bottom}" '
+        f'<line x1="40" y1="{_SVG_CHART_BOTTOM}" x2="{_SVG_WIDTH - 40}" y2="{_SVG_CHART_BOTTOM}" '
         'stroke="#6c757d" stroke-width="1"/>',
     ]
-
-    for idx, (label, val) in enumerate(zip(labels, values, strict=True)):
-        bar_h = (val / max_val) * chart_height
-        x = 40 + idx * bar_slot + (bar_slot - bar_width) / 2.0
-        y = chart_bottom - bar_h
-        color = EMOTION_COLORS.get(label, "#A9A9A9")
-        parts.append(
-            f'<rect x="{x:.1f}" y="{y:.1f}" width="{bar_width:.1f}" '
-            f'height="{bar_h:.1f}" fill="{html.escape(color, quote=True)}" rx="4"/>'
-        )
-        parts.append(
-            f'<text x="{x + bar_width / 2.0:.1f}" y="{y - 6:.1f}" text-anchor="middle" '
-            f'font-family="sans-serif" font-size="12" fill="#212529">{val}</text>'
-        )
-        parts.append(
-            f'<text x="{x + bar_width / 2.0:.1f}" y="{chart_bottom + 20}" text-anchor="middle" '
-            f'font-family="sans-serif" font-size="12" fill="#212529">'
-            f"{html.escape(label, quote=True)}</text>"
-        )
-
+    _append_svg_bars(parts, labels, values)
     parts.append(
-        f'<text x="{width // 2}" y="{height - 18}" text-anchor="middle" '
+        f'<text x="{_SVG_WIDTH // 2}" y="{_SVG_HEIGHT - 18}" text-anchor="middle" '
         f'font-family="sans-serif" font-size="13" fill="#495057">'
         f"{html.escape(subtitle_raw, quote=True)}</text>"
     )
@@ -180,7 +185,7 @@ def _dispatch_command(
         exported = svc.export_head_onnx()
         print(f"Exported ONNX head to {exported.onnx_path} (diff={exported.max_abs_diff:.2e})")
         return 0
-    if cmd == "prepare-backend" or args.prepare_fhe or args.prepare_ezkl:
+    if cmd == "prepare-backend" or any((args.prepare_fhe, args.prepare_ezkl)):
         return _handle_prepare(args, svc)
     return _handle_analyze(args, svc, svc.settings)
 

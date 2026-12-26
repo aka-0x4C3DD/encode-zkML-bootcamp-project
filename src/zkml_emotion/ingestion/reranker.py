@@ -25,17 +25,13 @@ class SemanticPostReranker:
         self._min_similarity = min_similarity
         self._min_keep = max(1, min_keep)
 
-    def rerank(
-        self,
+    @staticmethod
+    def _rank_posts(
         question: str,
         posts: Sequence[PostRecord],
         embedder: TextEmbedder,
-        limit: int,
-    ) -> list[PostRecord]:
-        """Rank posts by cosine similarity to question and prune off-topic items."""
-        if not posts or limit <= 0:
-            return []
-
+    ) -> list[tuple[float, int, PostRecord]]:
+        """Encode query + posts and return similarity-sorted PostRecord tuples."""
         texts = [question, *(post.text for post in posts)]
         vectors = np.asarray(embedder.encode(texts), dtype=np.float32)
         if vectors.ndim != 2 or vectors.shape[0] != len(texts):
@@ -43,9 +39,7 @@ class SemanticPostReranker:
 
         norms = np.linalg.norm(vectors, axis=1, keepdims=True)
         normalized = vectors / np.where(norms > 1e-12, norms, 1.0)
-        query_vec = normalized[0]
-        post_vecs = normalized[1:]
-        sims = post_vecs @ query_vec
+        sims = normalized[1:] @ normalized[0]
 
         indexed = [
             (
@@ -61,7 +55,20 @@ class SemanticPostReranker:
             for idx, post in enumerate(posts)
         ]
         indexed.sort(key=lambda item: (-item[0], item[1]))
+        return indexed
 
+    def rerank(
+        self,
+        question: str,
+        posts: Sequence[PostRecord],
+        embedder: TextEmbedder,
+        limit: int,
+    ) -> list[PostRecord]:
+        """Rank posts by cosine similarity to question and prune off-topic items."""
+        if not posts or limit <= 0:
+            return []
+
+        indexed = self._rank_posts(question, posts, embedder)
         filtered = [record for sim, _, record in indexed if sim >= self._min_similarity]
         if len(filtered) >= min(self._min_keep, len(indexed)):
             return filtered[:limit]

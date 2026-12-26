@@ -223,6 +223,48 @@ class EZKLBackend:
         except Exception:
             return False
 
+    def _validate_execute_inputs(
+        self, features: np.ndarray, head_spec: ClassificationHeadSpec
+    ) -> np.ndarray:
+        """Validate input rank, feature dimension, and per-job ZKP sample cap."""
+        arr = np.asarray(features, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] != head_spec.input_dim:
+            raise PrivacyBackendError(
+                f"Expected shape (N, {head_spec.input_dim}), got {arr.shape}."
+            )
+        if arr.shape[0] > self._max_zkp_posts:
+            raise PrivacyBackendError(
+                f"Sample count {arr.shape[0]} exceeds EZKL per-job cap {self._max_zkp_posts}."
+            )
+        return arr
+
+    def _run_sample_proofs(
+        self,
+        arr: np.ndarray,
+        head_spec: ClassificationHeadSpec,
+        artifact_dir: Path,
+        job_dir: Path,
+        start: float,
+    ) -> tuple[list[list[float]], list[dict[str, Any]]]:
+        """Prove and verify each sample sequentially inside the shared per-job budget."""
+        verified_logits: list[list[float]] = []
+        proof_summaries: list[dict[str, Any]] = []
+        for idx, row in enumerate(arr):
+            remaining = self._timeout_sec - (time.perf_counter() - start)
+            if remaining <= 0:
+                raise PrivacyBackendError("EZKL proving exceeded per-job timeout budget.")
+            sample_logits, summary = self._prove_single_sample(
+                row=row,
+                sample_idx=idx,
+                output_dim=head_spec.output_dim,
+                artifact_dir=artifact_dir,
+                job_dir=job_dir,
+                timeout_sec=remaining,
+            )
+            verified_logits.append(sample_logits)
+            proof_summaries.append(summary)
+        return verified_logits, proof_summaries
+
     def execute(
         self,
         features: np.ndarray,
@@ -240,53 +282,26 @@ class EZKLBackend:
                 "Run `zkml-emotion prepare-backend` with ZKML_PRIVACY_BACKEND=zkp first."
             )
 
-        arr = np.asarray(features, dtype=np.float32)
-        if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] != head_spec.input_dim:
-            raise PrivacyBackendError(
-                f"Expected shape (N, {head_spec.input_dim}), got {arr.shape}."
-            )
-        if arr.shape[0] > self._max_zkp_posts:
-            raise PrivacyBackendError(
-                f"Sample count {arr.shape[0]} exceeds EZKL per-job cap {self._max_zkp_posts}."
-            )
-
+        arr = self._validate_execute_inputs(features, head_spec)
         vk_path = resolve_contained_path(artifact_dir, _VK_NAME, create_base=False)
-
-        verified_logits: list[list[float]] = []
-        proof_summaries: list[dict[str, Any]] = []
-
-        for idx, row in enumerate(arr):
-            remaining = self._timeout_sec - (time.perf_counter() - start)
-            if remaining <= 0:
-                raise PrivacyBackendError("EZKL proving exceeded per-job timeout budget.")
-            sample_logits, summary = self._prove_single_sample(
-                row=row,
-                sample_idx=idx,
-                output_dim=head_spec.output_dim,
-                artifact_dir=artifact_dir,
-                job_dir=job_dir,
-                timeout_sec=remaining,
-            )
-            verified_logits.append(sample_logits)
-            proof_summaries.append(summary)
-
+        verified_logits, proof_summaries = self._run_sample_proofs(
+            arr, head_spec, artifact_dir, job_dir, start
+        )
         if (time.perf_counter() - start) > self._timeout_sec:
             raise PrivacyBackendError("EZKL proving exceeded per-job timeout budget.")
-        all_verified = bool(proof_summaries) and all(item["verified"] for item in proof_summaries)
-        if not all_verified:
+        if not proof_summaries or not all(item["verified"] for item in proof_summaries):
             raise PrivacyBackendError("One or more EZKL sample proofs failed verification.")
 
         vk_sha = compute_file_sha256(vk_path)
         if vk_sha != pinned_digests["vk_sha256"]:
             raise PrivacyBackendError("EZKL verification key digest changed during execution.")
-        elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
         return PrivacyExecutionResult(
             logits=np.asarray(verified_logits, dtype=np.float32),
             mode=self.mode,
             verified=True,
             is_mock=False,
             privacy_boundary="verifiable_head_zkp",
-            execution_ms=elapsed_ms,
+            execution_ms=round((time.perf_counter() - start) * 1000.0, 2),
             artifacts_digest=vk_sha,
             metadata={
                 "sample_count": len(proof_summaries),

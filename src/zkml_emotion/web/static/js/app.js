@@ -1,7 +1,14 @@
 /**
  * Safe, XSS-free frontend controller using Fetch API, CSRF tokens, and async job polling.
  */
-/* global AbortController, Chart, clearTimeout, document, fetch, setTimeout */
+/* global Chart */
+const {
+    AbortController: BrowserAbort,
+    clearTimeout: clearTimer,
+    document: doc,
+    fetch: apiFetch,
+    setTimeout: setTimer,
+} = globalThis;
 
 let emotionChart = null;
 let emotionRadarChart = null;
@@ -15,7 +22,7 @@ const EMOTION_COLOR_MAP = new Map([
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 
 function getCsrfToken() {
-    const meta = document.querySelector('meta[name="csrf-token"]');
+    const meta = doc.querySelector('meta[name="csrf-token"]');
     return meta ? meta.getAttribute("content") || "" : "";
 }
 
@@ -41,14 +48,14 @@ const JOB_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const JOB_POLL_PATH_RE = /^\/api\/v1\/jobs\/([A-Za-z0-9_-]{8,64})$/;
 
 function makeEl(tag, className, text) {
-    const el = document.createElement(tag);
+    const el = doc.createElement(tag);
     if (className) { el.className = className; }
     if (text !== undefined) { el.textContent = text; }
     return el;
 }
 
 function showAlert(message, kind, resumeHandler) {
-    const alertBox = document.getElementById("formAlert");
+    const alertBox = doc.getElementById("formAlert");
     alertBox.className = `alert alert-${kind}`;
     alertBox.replaceChildren();
     alertBox.appendChild(makeEl("span", "", message));
@@ -61,14 +68,14 @@ function showAlert(message, kind, resumeHandler) {
 }
 
 function clearAlert() {
-    const alertBox = document.getElementById("formAlert");
+    const alertBox = doc.getElementById("formAlert");
     alertBox.className = "alert d-none";
     alertBox.replaceChildren();
 }
 
 function setProgress(pct, text) {
-    const bar = document.getElementById("jobProgressBar");
-    const status = document.getElementById("jobStatusText");
+    const bar = doc.getElementById("jobProgressBar");
+    const status = doc.getElementById("jobStatusText");
     const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
     bar.style.width = `${clamped}%`;
     bar.setAttribute("aria-valuenow", String(clamped));
@@ -76,17 +83,25 @@ function setProgress(pct, text) {
     status.textContent = text || "Working...";
 }
 
-async function postJson(url, payload) {
-    const response = await fetch(url, {
-        method: "POST",
-        headers: {
-            "Content-Type": "application/json",
-            "X-CSRFToken": getCsrfToken(),
-        },
-        body: JSON.stringify(payload),
-    });
+async function readJsonResponse(response) {
     const data = await response.json().catch(() => ({}));
     return { ok: response.ok, status: response.status, data };
+}
+
+function buildPostInit(payload) {
+    return {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRFToken": getCsrfToken() },
+        body: JSON.stringify(payload),
+    };
+}
+
+async function postAnalyze(payload) {
+    return readJsonResponse(await apiFetch("/api/v1/analyze", buildPostInit(payload)));
+}
+
+async function postAuthTest(payload) {
+    return readJsonResponse(await apiFetch("/api/v1/auth/test", buildPostInit(payload)));
 }
 
 function isAborted(signal) {
@@ -98,7 +113,7 @@ function sleepMs(ms, signal) {
         return Promise.resolve();
     }
     return new Promise((resolve) => {
-        const timer = setTimeout(onDone, ms);
+        const timer = setTimer(onDone, ms);
         function onDone() {
             if (signal) {
                 signal.removeEventListener("abort", onAbort);
@@ -106,7 +121,7 @@ function sleepMs(ms, signal) {
             resolve();
         }
         function onAbort() {
-            clearTimeout(timer);
+            clearTimer(timer);
             resolve();
         }
         if (signal) {
@@ -143,7 +158,7 @@ function parseRetryAfterMs(headerVal, rateLimitErrors) {
 }
 
 async function fetchJobSnapshot(jobId, signal) {
-    const resp = await fetch("/api/v1/jobs/status", {
+    const resp = await apiFetch("/api/v1/jobs/status", {
         method: "POST",
         headers: { Accept: "application/json", "Content-Type": "application/json", "X-CSRFToken": getCsrfToken() },
         body: JSON.stringify({ job_id: extractSafeJobId(jobId, "") }),
@@ -232,45 +247,53 @@ async function pollJob(jobId, signal) {
     }
 }
 
+function getPrivacyPresentation(mode, verified, isMock) {
+    if (isMock) {
+        return { badgeClass: "badge bg-warning text-dark", badgeText: "MOCK ZK (NOT VERIFIED)", infoClass: "alert alert-warning small" };
+    }
+    if (verified) {
+        return { badgeClass: "badge bg-light text-success", badgeText: `${mode.toUpperCase()} VERIFIED`, infoClass: "alert alert-info small" };
+    }
+    return { badgeClass: "badge bg-secondary text-white", badgeText: `${mode.toUpperCase()} (UNVERIFIED)`, infoClass: "alert alert-secondary small" };
+}
+
+function buildPrivacySummaryLines(privacy, data, mode, verified, isMock) {
+    const boundary = String(privacy.privacy_boundary || "unknown");
+    const execMs = privacy.execution_ms != null ? `${privacy.execution_ms} ms` : "n/a";
+    const fetched = data.fetched_count ?? data.post_count;
+    return [
+        `Backend: ${mode} | Verified: ${verified} | Mock: ${isMock}`,
+        `Privacy Boundary: ${boundary} | Backend Time: ${execMs}`,
+        `Posts Fetched: ${fetched} -> Reranked & Analyzed: ${data.post_count}`,
+    ];
+}
+
 function renderPrivacyBanner(data) {
     const privacy = data.privacy || {};
-    const badge = document.getElementById("privacyBadge");
-    const info = document.getElementById("privacyInfo");
-    const profileBadge = document.getElementById("modelProfileBadge");
-
+    const badge = doc.getElementById("privacyBadge");
+    const info = doc.getElementById("privacyInfo");
+    const profileBadge = doc.getElementById("modelProfileBadge");
     const mode = String(privacy.mode || "plaintext");
     const verified = Boolean(privacy.verified);
     const isMock = Boolean(privacy.is_mock);
-    const boundary = String(privacy.privacy_boundary || "unknown");
-    const execMs = privacy.execution_ms != null ? `${privacy.execution_ms} ms` : "n/a";
 
-    profileBadge.textContent = `${data.classifier_profile || "potion_8m"} (${data.head_architecture || "poly_mlp_2layer"})`;
+    const profile = data.classifier_profile || "potion_8m";
+    const arch = data.head_architecture || "poly_mlp_2layer";
+    profileBadge.textContent = `${profile} (${arch})`;
 
-    if (isMock) {
-        badge.className = "badge bg-warning text-dark";
-        badge.textContent = "MOCK ZK (NOT VERIFIED)";
-        info.className = "alert alert-warning small";
-    } else if (verified) {
-        badge.className = "badge bg-light text-success";
-        badge.textContent = `${mode.toUpperCase()} VERIFIED`;
-        info.className = "alert alert-info small";
-    } else {
-        badge.className = "badge bg-secondary text-white";
-        badge.textContent = `${mode.toUpperCase()} (UNVERIFIED)`;
-        info.className = "alert alert-secondary small";
-    }
+    const style = getPrivacyPresentation(mode, verified, isMock);
+    badge.className = style.badgeClass;
+    badge.textContent = style.badgeText;
+    info.className = style.infoClass;
 
     info.replaceChildren();
-    const lines = [
-        `Backend: ${mode} | Verified: ${verified} | Mock: ${isMock}`,
-        `Privacy Boundary: ${boundary} | Backend Time: ${execMs}`,
-        `Posts Fetched: ${data.fetched_count ?? data.post_count} -> Reranked & Analyzed: ${data.post_count}`,
-    ];
-    for (const line of lines) { info.appendChild(makeEl("div", "", line)); }
+    for (const line of buildPrivacySummaryLines(privacy, data, mode, verified, isMock)) {
+        info.appendChild(makeEl("div", "", line));
+    }
 }
 
 function renderSamplePosts(data) {
-    const container = document.getElementById("sample-posts");
+    const container = doc.getElementById("sample-posts");
     container.replaceChildren();
     const posts = Array.isArray(data.sample_posts) ? data.sample_posts : [];
     const emotionsData = Array.isArray(data.emotions_data) ? data.emotions_data : [];
@@ -304,9 +327,9 @@ function renderSamplePosts(data) {
 }
 
 function renderResults(data) {
-    document.getElementById("result-question").textContent = String(data.question || "");
-    document.getElementById("result-post-count").textContent = String(data.post_count || 0);
-    const overallEl = document.getElementById("result-overall-emotion");
+    doc.getElementById("result-question").textContent = String(data.question || "");
+    doc.getElementById("result-post-count").textContent = String(data.post_count || 0);
+    const overallEl = doc.getElementById("result-overall-emotion");
     const overallEmotion = String(data.overall_emotion || "neutral");
     overallEl.textContent = overallEmotion;
     overallEl.style.color = sanitizeHexColor(null, overallEmotion);
@@ -317,7 +340,7 @@ function renderResults(data) {
     createEmotionRadarChart("emotionRadarChart", data);
     createEmotionBreakdownChart("emotionBreakdownChart", data);
 
-    const resultsEl = document.getElementById("results");
+    const resultsEl = doc.getElementById("results");
     resultsEl.style.display = "block";
     resultsEl.scrollIntoView({ behavior: "smooth", block: "start" });
 }
@@ -335,7 +358,7 @@ function getEntryEmotionScore(entry, emotion) {
 }
 
 function createEmotionDonutChart(canvasId, data) {
-    const ctx = document.getElementById(canvasId).getContext("2d");
+    const ctx = doc.getElementById(canvasId).getContext("2d");
     if (emotionChart) { emotionChart.destroy(); }
     const countsObj = data.emotion_counts || {};
     const labels = Object.keys(countsObj);
@@ -363,7 +386,7 @@ function createEmotionDonutChart(canvasId, data) {
 }
 
 function createEmotionRadarChart(canvasId, data) {
-    const ctx = document.getElementById(canvasId).getContext("2d");
+    const ctx = doc.getElementById(canvasId).getContext("2d");
     if (emotionRadarChart) { emotionRadarChart.destroy(); }
     const scoresObj = data.emotion_scores || {};
     const labels = Object.keys(scoresObj);
@@ -383,7 +406,7 @@ function createEmotionRadarChart(canvasId, data) {
 }
 
 function createEmotionBreakdownChart(canvasId, data) {
-    const ctx = document.getElementById(canvasId).getContext("2d");
+    const ctx = doc.getElementById(canvasId).getContext("2d");
     if (emotionBreakdownChart) { emotionBreakdownChart.destroy(); }
     const items = (data.emotions_data || []).slice(0, 10);
     const datasets = Object.keys(data.emotion_scores || {}).map((emotion) => ({
@@ -398,11 +421,11 @@ function createEmotionBreakdownChart(canvasId, data) {
     });
 }
 
-document.addEventListener("DOMContentLoaded", () => {
-    const form = document.getElementById("sentimentForm");
-    const loader = document.getElementById("loader");
-    const submitBtn = document.getElementById("submitBtn");
-    const testAuthBtn = document.getElementById("testAuth");
+doc.addEventListener("DOMContentLoaded", () => {
+    const form = doc.getElementById("sentimentForm");
+    const loader = doc.getElementById("loader");
+    const submitBtn = doc.getElementById("submitBtn");
+    const testAuthBtn = doc.getElementById("testAuth");
 
     let pollGeneration = 0;
     let activePollController = null;
@@ -437,7 +460,7 @@ document.addEventListener("DOMContentLoaded", () => {
     async function runPollLifecycle(jobId) {
         abortActivePoll();
         const myGen = pollGeneration;
-        const controller = new AbortController();
+        const controller = new BrowserAbort();
         activePollController = controller;
 
         clearAlert();
@@ -462,61 +485,58 @@ document.addEventListener("DOMContentLoaded", () => {
         }
     }
 
+    function readAnalyzePayload(question) {
+        return {
+            question,
+            limit: Number(doc.getElementById("postLimit").value) || 20,
+            privacy_backend: doc.getElementById("privacyBackend").value,
+            username: doc.getElementById("username").value.trim() || null,
+            password: doc.getElementById("password").value || null,
+        };
+    }
+
+    async function submitAndPollAnalysis(payload, submitGen) {
+        try {
+            const { ok, data } = await postAnalyze(payload);
+            if (submitGen !== pollGeneration) { return; }
+            if (!ok) { throw new Error(data.error || "Failed to queue analysis."); }
+            await runPollLifecycle(extractSafeJobId(data.job_id, data.poll_url));
+        } catch (err) {
+            if (submitGen !== pollGeneration) { return; }
+            showAlert(err instanceof Error ? err.message : "Analysis failed.", "danger");
+            submitBtn.disabled = false;
+            loader.style.display = "none";
+        }
+    }
+
     form.addEventListener("submit", async (event) => {
         event.preventDefault();
         clearAlert();
-
-        const question = document.getElementById("question").value.trim();
+        const question = doc.getElementById("question").value.trim();
         if (!question) {
             showAlert("Please enter a question or topic to analyze.", "warning");
             return;
         }
-
-        const payload = {
-            question,
-            limit: Number(document.getElementById("postLimit").value) || 20,
-            privacy_backend: document.getElementById("privacyBackend").value,
-            username: document.getElementById("username").value.trim() || null,
-            password: document.getElementById("password").value || null,
-        };
-
         abortActivePoll();
         const submitGen = pollGeneration;
         submitBtn.disabled = true;
         loader.style.display = "block";
-        document.getElementById("results").style.display = "none";
+        doc.getElementById("results").style.display = "none";
         setProgress(10, "Submitting job...");
-
-        try {
-            const { ok, data } = await postJson("/api/v1/analyze", payload);
-            if (submitGen !== pollGeneration) {
-                return;
-            }
-            if (!ok) {
-                throw new Error(data.error || "Failed to queue analysis.");
-            }
-            const jobId = extractSafeJobId(data.job_id, data.poll_url);
-            await runPollLifecycle(jobId);
-        } catch (err) {
-            if (submitGen === pollGeneration) {
-                showAlert(err instanceof Error ? err.message : "Analysis failed.", "danger");
-                submitBtn.disabled = false;
-                loader.style.display = "none";
-            }
-        }
+        await submitAndPollAnalysis(readAnalyzePayload(question), submitGen);
     });
 
     testAuthBtn.addEventListener("click", async () => {
         clearAlert();
-        const username = document.getElementById("username").value.trim();
-        const password = document.getElementById("password").value;
+        const username = doc.getElementById("username").value.trim();
+        const password = doc.getElementById("password").value;
         if (!username || !password) {
             showAlert("Provide both Bluesky handle and app password to test.", "warning");
             return;
         }
         testAuthBtn.disabled = true;
         try {
-            const { ok, data } = await postJson("/api/v1/auth/test", { username, password });
+            const { ok, data } = await postAuthTest({ username, password });
             showAlert(
                 ok ? "Authentication successful." : data.error || "Authentication failed.",
                 ok ? "success" : "danger"

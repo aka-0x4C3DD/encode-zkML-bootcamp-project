@@ -173,12 +173,7 @@ class BlueskyQueryBuilder:
                 f"Question exceeds maximum length of {self._max_question_length} characters."
             )
 
-        quoted = [f'"{m.strip()}"' for m in _QUOTED_PHRASE_RE.findall(cleaned) if m.strip()]
-        stripped = _strip_lead_in(_QUOTED_PHRASE_RE.sub(" ", cleaned))
-        tokens = _extract_signal_tokens(stripped)
-        acronyms = [match.group(0) for match in _WORD_BOUNDARY_TECH_RE.finditer(stripped)]
-
-        keywords = tuple(dict.fromkeys([*quoted, *tokens, *acronyms]))
+        keywords = _extract_query_keywords(cleaned)
         if not keywords:
             fallback = _sanitize_raw_fallback(cleaned)
             return QueryPlan(
@@ -190,15 +185,24 @@ class BlueskyQueryBuilder:
 
         primary_terms = keywords[:4]
         primary_query = " ".join(primary_terms)
-        fallbacks: list[str] = []
-        if len(primary_terms) > 1:
-            fallbacks.extend(keywords[:6])
+        fallbacks = [
+            q for q in (keywords[:6] if len(primary_terms) > 1 else ()) if q != primary_query
+        ]
         return QueryPlan(
             original_question=cleaned,
             primary_query=primary_query,
-            fallback_queries=tuple(dict.fromkeys(q for q in fallbacks if q != primary_query)),
+            fallback_queries=tuple(dict.fromkeys(fallbacks)),
             keywords=keywords,
         )
+
+
+def _extract_query_keywords(cleaned: str) -> tuple[str, ...]:
+    """Extract ordered quoted phrases, signal tokens, and tech acronyms."""
+    quoted = [f'"{m.strip()}"' for m in _QUOTED_PHRASE_RE.findall(cleaned) if m.strip()]
+    stripped = _strip_lead_in(_QUOTED_PHRASE_RE.sub(" ", cleaned))
+    tokens = _extract_signal_tokens(stripped)
+    acronyms = [match.group(0) for match in _WORD_BOUNDARY_TECH_RE.finditer(stripped)]
+    return tuple(dict.fromkeys([*quoted, *tokens, *acronyms]))
 
 
 def _strip_lead_in(text: str) -> str:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -86,6 +87,52 @@ class PolyMLPStudent(nn.Module):
         return logits, z1
 
 
+def _extract_valid_corpus_text(row: dict[str, Any]) -> str | None:
+    """Return normalized GoEmotions text if clear and within length bounds, else None."""
+    if row.get("example_very_unclear", "False") == "True":
+        return None
+    text = " ".join((row.get("text") or "").split())
+    if 12 <= len(text) <= 280:
+        return text
+    return None
+
+
+def _collect_corpus_buckets(csv_path: str, samples_per_class: int) -> dict[str, list[str]]:
+    """Read deduplicated GoEmotions sentences into per-emotion buckets."""
+    buckets: dict[str, list[str]] = defaultdict(list)
+    seen_texts: set[str] = set()
+    with Path(csv_path).open(encoding="utf-8", newline="") as handle:
+        for row in csv.DictReader(handle):
+            text = _extract_valid_corpus_text(row)
+            if text is None or text in seen_texts:
+                continue
+            label = _pick_canonical_label(row)
+            if label is not None and len(buckets[label]) < samples_per_class * 3:
+                seen_texts.add(text)
+                buckets[label].append(text)
+    return buckets
+
+
+def _sample_balanced_examples(
+    buckets: dict[str, list[str]],
+    samples_per_class: int,
+    rng: np.random.Generator,
+) -> tuple[list[str], list[int]]:
+    """Combine curated examples with balanced random samples and shuffle the dataset."""
+    texts: list[str] = []
+    labels: list[int] = []
+    for idx, emotion in enumerate(EMOTION_LABELS):
+        pool = list(buckets[emotion])
+        shuffled_pool = [pool[int(i)] for i in rng.permutation(len(pool))]
+        curated = _CURATED_SOCIAL_EXAMPLES[emotion]
+        selected = curated + shuffled_pool[: max(0, samples_per_class - len(curated))]
+        texts.extend(selected)
+        labels.extend([idx] * len(selected))
+
+    order = rng.permutation(len(texts))
+    return [texts[int(i)] for i in order], [labels[int(i)] for i in order]
+
+
 def load_balanced_corpus(samples_per_class: int, seed: int) -> tuple[list[str], list[int]]:
     """Load balanced 7-emotion examples from GoEmotions plus curated social samples."""
     csv_path = hf_hub_download(
@@ -95,35 +142,8 @@ def load_balanced_corpus(samples_per_class: int, seed: int) -> tuple[list[str], 
         revision="bd3ed9a7817b7a9f0742593ac893ab7b2dc2b996",
     )
     rng = np.random.default_rng(seed)
-    buckets: dict[str, list[str]] = defaultdict(list)
-    seen_texts: set[str] = set()
-
-    with Path(csv_path).open(encoding="utf-8", newline="") as handle:
-        reader = csv.DictReader(handle)
-        for row in reader:
-            if row.get("example_very_unclear", "False") == "True":
-                continue
-            text = " ".join((row.get("text") or "").split())
-            if len(text) < 12 or len(text) > 280 or text in seen_texts:
-                continue
-            label = _pick_canonical_label(row)
-            if label is not None and len(buckets[label]) < samples_per_class * 3:
-                seen_texts.add(text)
-                buckets[label].append(text)
-
-    texts: list[str] = []
-    labels: list[int] = []
-    for idx, emotion in enumerate(EMOTION_LABELS):
-        pool = list(buckets[emotion])
-        shuffled_pool = [pool[int(i)] for i in rng.permutation(len(pool))]
-        curated = _CURATED_SOCIAL_EXAMPLES[emotion]
-        selected = curated + shuffled_pool[: max(0, samples_per_class - len(curated))]
-        for sentence in selected:
-            texts.append(sentence)
-            labels.append(idx)
-
-    order = rng.permutation(len(texts))
-    return [texts[int(i)] for i in order], [labels[int(i)] for i in order]
+    buckets = _collect_corpus_buckets(csv_path, samples_per_class)
+    return _sample_balanced_examples(buckets, samples_per_class, rng)
 
 
 def _pick_canonical_label(row: dict[str, Any]) -> str | None:
@@ -146,10 +166,12 @@ def compute_teacher_logits(
     tokenizer = AutoTokenizer.from_pretrained(
         settings.hartmann_model_id,
         revision=settings.hartmann_revision,
+        trust_remote_code=False,
     )
     model = AutoModelForSequenceClassification.from_pretrained(
         settings.hartmann_model_id,
         revision=settings.hartmann_revision,
+        trust_remote_code=False,
     )
     model.eval()
     chunks: list[np.ndarray] = []
@@ -187,6 +209,40 @@ def encode_potion_embeddings(texts: list[str], settings: Settings) -> np.ndarray
     return np.asarray(encoder.encode(texts, normalize=True), dtype=np.float32)
 
 
+@dataclass(frozen=True, slots=True)
+class _DistillationSplit:
+    """Train/validation split tensors and arrays for polynomial head distillation."""
+
+    x_train: torch.Tensor
+    t_train: torch.Tensor
+    y_train: torch.Tensor
+    x_val: torch.Tensor
+    t_val: np.ndarray
+    y_val: np.ndarray
+
+
+def _split_distillation_data(
+    embeddings: np.ndarray,
+    teacher_logits: np.ndarray,
+    hard_labels: np.ndarray,
+    seed: int,
+) -> _DistillationSplit:
+    """Deterministically split distillation tensors into 85% train and 15% validation."""
+    rng = np.random.default_rng(seed)
+    indices = np.arange(len(embeddings))
+    rng.shuffle(indices)
+    split = int(0.85 * len(indices))
+    train_idx, val_idx = indices[:split], indices[split:]
+    return _DistillationSplit(
+        x_train=torch.from_numpy(embeddings[train_idx]),
+        t_train=torch.from_numpy(teacher_logits[train_idx]),
+        y_train=torch.from_numpy(hard_labels[train_idx]).long(),
+        x_val=torch.from_numpy(embeddings[val_idx]),
+        t_val=teacher_logits[val_idx],
+        y_val=hard_labels[val_idx],
+    )
+
+
 def train_student_head(
     embeddings: np.ndarray,
     teacher_logits: np.ndarray,
@@ -197,20 +253,7 @@ def train_student_head(
 ) -> tuple[PolyMLPStudent, float, float]:
     """Train polynomial MLP student with KL distillation + CE + pre-activation bound."""
     torch.manual_seed(seed)
-    rng = np.random.default_rng(seed)
-    indices = np.arange(len(embeddings))
-    rng.shuffle(indices)
-    split = int(0.85 * len(indices))
-    train_idx, val_idx = indices[:split], indices[split:]
-
-    x_train = torch.from_numpy(embeddings[train_idx])
-    t_train = torch.from_numpy(teacher_logits[train_idx])
-    y_train = torch.from_numpy(hard_labels[train_idx]).long()
-
-    x_val = torch.from_numpy(embeddings[val_idx])
-    t_val = teacher_logits[val_idx]
-    y_val = hard_labels[val_idx]
-
+    split = _split_distillation_data(embeddings, teacher_logits, hard_labels, seed)
     student = PolyMLPStudent(
         input_dim=int(embeddings.shape[1]),
         hidden_dim=hidden_dim,
@@ -223,38 +266,56 @@ def train_student_head(
     for _ in range(epochs):
         student.train()
         optimizer.zero_grad()
-        logits, z1 = student.forward_with_preact(x_train)
+        logits, z1 = student.forward_with_preact(split.x_train)
         kd_loss = F.kl_div(
             F.log_softmax(logits / temperature, dim=1),
-            F.softmax(t_train / temperature, dim=1),
+            F.softmax(split.t_train / temperature, dim=1),
             reduction="batchmean",
         ) * (temperature**2)
-        ce_loss = F.cross_entropy(logits, y_train)
+        ce_loss = F.cross_entropy(logits, split.y_train)
         bound_loss = torch.mean(torch.relu(torch.abs(z1) - 3.0) ** 2)
-        loss = 0.7 * kd_loss + 0.3 * ce_loss + 0.05 * bound_loss
-        loss.backward()
+        (0.7 * kd_loss + 0.3 * ce_loss + 0.05 * bound_loss).backward()
         optimizer.step()
         scheduler.step()
 
     student.eval()
     with torch.no_grad():
-        val_logits, _ = student.forward_with_preact(x_val)
+        val_logits, _ = student.forward_with_preact(split.x_val)
         preds = torch.argmax(val_logits, dim=1).numpy()
-    val_acc = float(np.mean(preds == y_val))
-    teacher_preds = np.argmax(t_val, axis=1)
-    teacher_agree = float(np.mean(preds == teacher_preds))
+    val_acc = float(np.mean(preds == split.y_val))
+    teacher_agree = float(np.mean(preds == np.argmax(split.t_val, axis=1)))
     return student, val_acc, teacher_agree
 
 
-def main() -> None:
-    """Run teacher distillation and persist SHA-256 verified potion-base-8M head assets."""
+def _parse_distill_args() -> argparse.Namespace:
+    """Parse CLI arguments for the teacher distillation script."""
     parser = argparse.ArgumentParser(description="Distill polynomial MLP head for potion-base-8M.")
     parser.add_argument("--samples-per-class", type=int, default=350)
     parser.add_argument("--epochs", type=int, default=450)
     parser.add_argument("--hidden-dim", type=int, default=64)
     parser.add_argument("--seed", type=int, default=42)
-    args = parser.parse_args()
+    return parser.parse_args()
 
+
+def _build_distilled_head_spec(student: PolyMLPStudent) -> ClassificationHeadSpec:
+    """Convert trained PolyMLPStudent PyTorch weights into ClassificationHeadSpec."""
+    return ClassificationHeadSpec(
+        architecture="poly_mlp_2layer",
+        input_dim=256,
+        output_dim=len(EMOTION_LABELS),
+        labels=EMOTION_LABELS,
+        w1=student.fc1.weight.detach().cpu().numpy().astype(np.float32),
+        b1=student.fc1.bias.detach().cpu().numpy().astype(np.float32),
+        w2=student.fc2.weight.detach().cpu().numpy().astype(np.float32),
+        b2=student.fc2.bias.detach().cpu().numpy().astype(np.float32),
+        poly_coeffs=(0.125, 0.5, 0.0),
+        profile_name="potion_8m",
+    )
+
+
+def main() -> None:
+    """Run teacher distillation and persist SHA-256 verified potion-base-8M head assets."""
+    args = _parse_distill_args()
     settings = Settings()
     print(f"Loading GoEmotions corpus (target {args.samples_per_class}/class)...")
     texts, labels = load_balanced_corpus(args.samples_per_class, args.seed)
@@ -274,27 +335,12 @@ def main() -> None:
         epochs=args.epochs,
         hidden_dim=args.hidden_dim,
     )
-
-    spec = ClassificationHeadSpec(
-        architecture="poly_mlp_2layer",
-        input_dim=256,
-        output_dim=len(EMOTION_LABELS),
-        labels=EMOTION_LABELS,
-        w1=student.fc1.weight.detach().cpu().numpy().astype(np.float32),
-        b1=student.fc1.bias.detach().cpu().numpy().astype(np.float32),
-        w2=student.fc2.weight.detach().cpu().numpy().astype(np.float32),
-        b2=student.fc2.bias.detach().cpu().numpy().astype(np.float32),
-        poly_coeffs=(0.125, 0.5, 0.0),
-        profile_name="potion_8m",
-    )
-
     assets_dir = Path(__file__).resolve().parents[1] / "src" / "zkml_emotion" / "ml" / "assets"
     npz_path = assets_dir / "potion_emotion_head_v1.npz"
-    manifest_path = assets_dir / "potion_emotion_head_v1.json"
     digest = save_head_spec_to_npz(
-        spec,
+        _build_distilled_head_spec(student),
         npz_path,
-        manifest_path,
+        assets_dir / "potion_emotion_head_v1.json",
         extra_metadata={
             "encoder_model": settings.potion_model_id,
             "encoder_revision": settings.potion_revision,

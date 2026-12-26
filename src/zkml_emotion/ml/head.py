@@ -81,16 +81,15 @@ def forward_head(spec: ClassificationHeadSpec, features: np.ndarray) -> np.ndarr
     return logits.astype(np.float32)
 
 
-def load_head_spec_from_npz(
+def _load_verified_head_manifest(
     npz_path: Path,
     manifest_path: Path,
-) -> ClassificationHeadSpec:
-    """Load and SHA-256 verify a classification head artifact from .npz + .json."""
+) -> tuple[dict[str, Any], str]:
+    """Read head JSON manifest and verify the .npz SHA-256 digest."""
     if not manifest_path.is_file() or not npz_path.is_file():
         raise ModelLoadError(
             f"Missing classification head artifacts: {npz_path} or {manifest_path}."
         )
-
     try:
         manifest: dict[str, Any] = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -103,32 +102,42 @@ def load_head_spec_from_npz(
             f"Head artifact SHA-256 mismatch for {npz_path}: "
             f"expected {expected_sha}, got {actual_sha}."
         )
+    return manifest, actual_sha
 
+
+def _load_head_tensors(
+    npz_path: Path,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """Load weight arrays from .npz safely and reject non-finite tensors."""
     with np.load(npz_path, allow_pickle=False) as archive:
         w1 = np.asarray(archive["w1"], dtype=np.float32)
         b1 = np.asarray(archive["b1"], dtype=np.float32)
         w2 = np.asarray(archive["w2"], dtype=np.float32) if "w2" in archive else None
         b2 = np.asarray(archive["b2"], dtype=np.float32) if "b2" in archive else None
-
     for tensor_name, tensor in (("w1", w1), ("b1", b1), ("w2", w2), ("b2", b2)):
         if tensor is not None and not np.all(np.isfinite(tensor)):
             raise ModelLoadError(f"Non-finite values found in head weight tensor {tensor_name}.")
+    return w1, b1, w2, b2
 
-    architecture = manifest.get("architecture", "poly_mlp_2layer")
-    labels = tuple(str(lbl) for lbl in manifest["labels"])
+
+def load_head_spec_from_npz(
+    npz_path: Path,
+    manifest_path: Path,
+) -> ClassificationHeadSpec:
+    """Load and SHA-256 verify a classification head artifact from .npz + .json."""
+    manifest, actual_sha = _load_verified_head_manifest(npz_path, manifest_path)
+    w1, b1, w2, b2 = _load_head_tensors(npz_path)
     poly_raw = manifest.get("poly_coeffs", [0.125, 0.5, 0.0])
-    poly_coeffs = (float(poly_raw[0]), float(poly_raw[1]), float(poly_raw[2]))
-
     spec = ClassificationHeadSpec(
-        architecture=architecture,
+        architecture=manifest.get("architecture", "poly_mlp_2layer"),
         input_dim=int(manifest["input_dim"]),
         output_dim=int(manifest["output_dim"]),
-        labels=labels,
+        labels=tuple(str(lbl) for lbl in manifest["labels"]),
         w1=w1,
         b1=b1,
         w2=w2,
         b2=b2,
-        poly_coeffs=poly_coeffs,
+        poly_coeffs=(float(poly_raw[0]), float(poly_raw[1]), float(poly_raw[2])),
         manifest_sha256=actual_sha,
         profile_name=str(manifest.get("profile_name", "potion_8m")),
     )
@@ -175,6 +184,19 @@ def save_head_spec_to_npz(
     return digest
 
 
+def _validate_poly_layer_shapes(spec: ClassificationHeadSpec) -> None:
+    """Validate second-layer tensor shapes for poly_mlp_2layer heads."""
+    if spec.w2 is None or spec.b2 is None:
+        raise ModelLoadError("poly_mlp_2layer head requires w2 and b2.")
+    hidden_dim = spec.w1.shape[0]
+    if spec.w2.shape != (spec.output_dim, hidden_dim):
+        raise ModelLoadError(
+            f"Invalid w2 shape {spec.w2.shape}; expected ({spec.output_dim}, {hidden_dim})."
+        )
+    if spec.b2.shape != (spec.output_dim,):
+        raise ModelLoadError(f"Invalid b2 shape {spec.b2.shape}; expected ({spec.output_dim},).")
+
+
 def _validate_head_shapes(spec: ClassificationHeadSpec) -> None:
     """Validate internal matrix/vector dimensions for a ClassificationHeadSpec."""
     if spec.output_dim != len(spec.labels):
@@ -187,12 +209,4 @@ def _validate_head_shapes(spec: ClassificationHeadSpec) -> None:
         if spec.w1.shape[0] != spec.output_dim:
             raise ModelLoadError("Linear head w1 rows must equal output_dim.")
         return
-    if spec.w2 is None or spec.b2 is None:
-        raise ModelLoadError("poly_mlp_2layer head requires w2 and b2.")
-    hidden_dim = spec.w1.shape[0]
-    if spec.w2.shape != (spec.output_dim, hidden_dim):
-        raise ModelLoadError(
-            f"Invalid w2 shape {spec.w2.shape}; expected ({spec.output_dim}, {hidden_dim})."
-        )
-    if spec.b2.shape != (spec.output_dim,):
-        raise ModelLoadError(f"Invalid b2 shape {spec.b2.shape}; expected ({spec.output_dim},).")
+    _validate_poly_layer_shapes(spec)

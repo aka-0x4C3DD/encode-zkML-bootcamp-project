@@ -31,6 +31,38 @@ class ExportedHeadOnnx:
     max_abs_diff: float
 
 
+def _append_poly_mlp_layer(
+    spec: ClassificationHeadSpec,
+    output_name: str,
+    initializers: list[onnx.TensorProto],
+    nodes: list[onnx.NodeProto],
+) -> None:
+    """Append polynomial activation and second linear layer to ONNX graph components."""
+    if spec.w2 is None or spec.b2 is None:
+        raise ModelLoadError("poly_mlp_2layer head requires w2 and b2 for ONNX export.")
+    c2, c1, c0 = spec.poly_coeffs
+    initializers.extend(
+        [
+            numpy_helper.from_array(np.array([c2], dtype=np.float32), name="c2"),
+            numpy_helper.from_array(np.array([c1], dtype=np.float32), name="c1"),
+            numpy_helper.from_array(np.array([c0], dtype=np.float32), name="c0"),
+            numpy_helper.from_array(spec.w2.astype(np.float32).T.copy(), name="w2_t"),
+            numpy_helper.from_array(spec.b2.astype(np.float32).copy(), name="b2"),
+        ]
+    )
+    nodes.extend(
+        [
+            helper.make_node("Mul", ["z1", "z1"], ["z1_sq"]),
+            helper.make_node("Mul", ["z1_sq", "c2"], ["poly_quad"]),
+            helper.make_node("Mul", ["z1", "c1"], ["poly_lin"]),
+            helper.make_node("Add", ["poly_quad", "poly_lin"], ["h1_no_bias"]),
+            helper.make_node("Add", ["h1_no_bias", "c0"], ["h1"]),
+            helper.make_node("MatMul", ["h1", "w2_t"], ["z2_mm"]),
+            helper.make_node("Add", ["z2_mm", "b2"], [output_name]),
+        ]
+    )
+
+
 def _build_head_onnx_model(
     spec: ClassificationHeadSpec,
     input_name: str,
@@ -42,37 +74,13 @@ def _build_head_onnx_model(
         numpy_helper.from_array(spec.w1.astype(np.float32).T.copy(), name="w1_t"),
         numpy_helper.from_array(spec.b1.astype(np.float32).copy(), name="b1"),
     ]
-    nodes = [
-        helper.make_node("MatMul", [input_name, "w1_t"], ["z1_mm"]),
-        helper.make_node("Add", ["z1_mm", "b1"], ["z1"]),
-    ]
+    nodes = [helper.make_node("MatMul", [input_name, "w1_t"], ["z1_mm"])]
 
     if spec.architecture == "linear":
-        nodes[-1] = helper.make_node("Add", ["z1_mm", "b1"], [output_name])
+        nodes.append(helper.make_node("Add", ["z1_mm", "b1"], [output_name]))
     else:
-        if spec.w2 is None or spec.b2 is None:
-            raise ModelLoadError("poly_mlp_2layer head requires w2 and b2 for ONNX export.")
-        c2, c1, c0 = spec.poly_coeffs
-        initializers.extend(
-            [
-                numpy_helper.from_array(np.array([c2], dtype=np.float32), name="c2"),
-                numpy_helper.from_array(np.array([c1], dtype=np.float32), name="c1"),
-                numpy_helper.from_array(np.array([c0], dtype=np.float32), name="c0"),
-                numpy_helper.from_array(spec.w2.astype(np.float32).T.copy(), name="w2_t"),
-                numpy_helper.from_array(spec.b2.astype(np.float32).copy(), name="b2"),
-            ]
-        )
-        nodes.extend(
-            [
-                helper.make_node("Mul", ["z1", "z1"], ["z1_sq"]),
-                helper.make_node("Mul", ["z1_sq", "c2"], ["poly_quad"]),
-                helper.make_node("Mul", ["z1", "c1"], ["poly_lin"]),
-                helper.make_node("Add", ["poly_quad", "poly_lin"], ["h1_no_bias"]),
-                helper.make_node("Add", ["h1_no_bias", "c0"], ["h1"]),
-                helper.make_node("MatMul", ["h1", "w2_t"], ["z2_mm"]),
-                helper.make_node("Add", ["z2_mm", "b2"], [output_name]),
-            ]
-        )
+        nodes.append(helper.make_node("Add", ["z1_mm", "b1"], ["z1"]))
+        _append_poly_mlp_layer(spec, output_name, initializers, nodes)
 
     graph = helper.make_graph(
         nodes=nodes,

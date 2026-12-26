@@ -7,6 +7,7 @@ import stat
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import tenseal as ts
@@ -113,6 +114,32 @@ class FHEClientKeyring:
         return np.asarray(rows, dtype=np.float32)
 
 
+def _load_public_eval_context(public_context_bytes: bytes) -> Any:
+    """Deserialize a public TenSEAL CKKS context and reject any secret-key material."""
+    try:
+        eval_ctx = ts.context_from(public_context_bytes)
+    except Exception as exc:
+        raise PrivacyBackendError("Malformed public FHE evaluation context.") from exc
+    if eval_ctx.is_private():
+        raise PrivacyBackendError(
+            "Refusing private CKKS context with secret key in server evaluator."
+        )
+    return eval_ctx
+
+
+def _extract_poly_head_lists(
+    head_spec: ClassificationHeadSpec,
+) -> tuple[list[list[float]], list[float], tuple[float, float, float]]:
+    """Extract second-layer weights and polynomial coefficients when using poly_mlp_2layer."""
+    if head_spec.architecture != "poly_mlp_2layer":
+        return [], [], (0.0, 0.0, 0.0)
+    if head_spec.w2 is None or head_spec.b2 is None:
+        raise PrivacyBackendError("Polynomial MLP head is missing second-layer weights.")
+    w2_t = head_spec.w2.astype(np.float64).T.tolist()
+    b2_list = head_spec.b2.astype(np.float64).tolist()
+    return w2_t, b2_list, head_spec.poly_coeffs
+
+
 class FHEPublicEvaluator:
     """Server-side homomorphic evaluator that never holds secret keys or calls decrypt."""
 
@@ -123,33 +150,14 @@ class FHEPublicEvaluator:
         head_spec: ClassificationHeadSpec,
     ) -> bytes:
         """Evaluate classification head homomorphically using a public CKKS context only."""
-        try:
-            eval_ctx = ts.context_from(public_context_bytes)
-        except Exception as exc:
-            raise PrivacyBackendError("Malformed public FHE evaluation context.") from exc
-
-        if eval_ctx.is_private():
-            raise PrivacyBackendError(
-                "Refusing private CKKS context with secret key in server evaluator."
-            )
-
+        eval_ctx = _load_public_eval_context(public_context_bytes)
         frames = unpack_frames(encrypted_features_payload)
         if not frames:
             raise PrivacyBackendError("Encrypted feature payload contains zero vectors.")
 
         w1_t = head_spec.w1.astype(np.float64).T.tolist()
         b1_list = head_spec.b1.astype(np.float64).tolist()
-
-        if head_spec.architecture == "poly_mlp_2layer":
-            if head_spec.w2 is None or head_spec.b2 is None:
-                raise PrivacyBackendError("Polynomial MLP head is missing second-layer weights.")
-            w2_t = head_spec.w2.astype(np.float64).T.tolist()
-            b2_list = head_spec.b2.astype(np.float64).tolist()
-            c2, c1, c0 = head_spec.poly_coeffs
-        else:
-            w2_t = []
-            b2_list = []
-            c2, c1, c0 = (0.0, 0.0, 0.0)
+        w2_t, b2_list, (c2, c1, c0) = _extract_poly_head_lists(head_spec)
 
         out_frames: list[bytes] = []
         for blob in frames:
@@ -240,23 +248,43 @@ class TenSEALFHEBackend:
         manifest_path = resolve_contained_path(artifact_dir, _MANIFEST_NAME, create_base=False)
         pub_path = resolve_contained_path(artifact_dir, _PUBLIC_CTX_NAME, create_base=False)
         sec_path = resolve_contained_path(artifact_dir, _KEYRING_FILE_NAME, create_base=False)
-        if not (manifest_path.is_file() and pub_path.is_file() and sec_path.is_file()):
+        if not manifest_path.is_file() or not pub_path.is_file() or not sec_path.is_file():
             return False
         try:
             data = json.loads(manifest_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return False
 
-        return (
-            data.get("classifier_profile") == self._classifier_profile
-            and data.get("architecture") == head_spec.architecture
-            and data.get("input_dim") == head_spec.input_dim
-            and data.get("output_dim") == head_spec.output_dim
-            and data.get("head_manifest_sha256") == head_spec.manifest_sha256
-            and data.get("head_fingerprint") == compute_head_fingerprint(head_spec)
-            and data.get("public_context_sha256") == compute_file_sha256(pub_path)
-            and data.get("secret_context_sha256") == compute_file_sha256(sec_path)
+        expected_pairs = (
+            ("classifier_profile", self._classifier_profile),
+            ("architecture", head_spec.architecture),
+            ("input_dim", head_spec.input_dim),
+            ("output_dim", head_spec.output_dim),
+            ("head_manifest_sha256", head_spec.manifest_sha256),
+            ("head_fingerprint", compute_head_fingerprint(head_spec)),
+            ("public_context_sha256", compute_file_sha256(pub_path)),
+            ("secret_context_sha256", compute_file_sha256(sec_path)),
         )
+        return all(data.get(key) == expected_val for key, expected_val in expected_pairs)
+
+    def _load_context_bytes(
+        self,
+        artifact_dir: Path,
+        pub_path: Path,
+        sec_path: Path,
+    ) -> tuple[bytes, bytes, str]:
+        """Load verified public/secret CKKS context bytes using an in-memory digest cache."""
+        pub_sha = compute_file_sha256(pub_path)
+        cache_key = (artifact_dir, pub_sha, compute_file_sha256(sec_path))
+        with self._cache_lock:
+            if self._cached_key == cache_key and self._cached_bytes is not None:
+                pub_bytes, sec_bytes = self._cached_bytes
+                return pub_bytes, sec_bytes, pub_sha
+            pub_bytes = pub_path.read_bytes()
+            sec_bytes = sec_path.read_bytes()
+            self._cached_key = cache_key
+            self._cached_bytes = (pub_bytes, sec_bytes)
+        return pub_bytes, sec_bytes, pub_sha
 
     def execute(
         self,
@@ -276,17 +304,7 @@ class TenSEALFHEBackend:
 
         pub_path = resolve_contained_path(artifact_dir, _PUBLIC_CTX_NAME, create_base=False)
         sec_path = resolve_contained_path(artifact_dir, _KEYRING_FILE_NAME, create_base=False)
-        pub_sha = compute_file_sha256(pub_path)
-        sec_sha = compute_file_sha256(sec_path)
-        cache_key = (artifact_dir, pub_sha, sec_sha)
-        with self._cache_lock:
-            if self._cached_key == cache_key and self._cached_bytes is not None:
-                pub_bytes, sec_bytes = self._cached_bytes
-            else:
-                pub_bytes = pub_path.read_bytes()
-                sec_bytes = sec_path.read_bytes()
-                self._cached_key = cache_key
-                self._cached_bytes = (pub_bytes, sec_bytes)
+        pub_bytes, sec_bytes, pub_sha = self._load_context_bytes(artifact_dir, pub_path, sec_path)
         keyring = FHEClientKeyring.from_secret_bytes(sec_bytes, head_spec.architecture)
 
         job_dir = Path(job_dir).resolve()
@@ -302,14 +320,13 @@ class TenSEALFHEBackend:
         write_bytes_artifact(job_dir, "encrypted_logits.zkf", enc_logits_payload)
 
         logits = keyring.decrypt_predictions(enc_logits_payload, head_spec.output_dim)
-        elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
         return PrivacyExecutionResult(
             logits=logits,
             mode=self.mode,
             verified=True,
             is_mock=False,
             privacy_boundary="single_node_verifiable_fhe",
-            execution_ms=elapsed_ms,
+            execution_ms=round((time.perf_counter() - start) * 1000.0, 2),
             artifacts_digest=pub_sha,
             metadata={
                 "sample_count": int(features.shape[0]),

@@ -58,6 +58,49 @@ class BlueskyClient:
             logger.warning("Bluesky authentication failed.")
             return False
 
+    @staticmethod
+    def _append_unique_posts(
+        batch: list[PostRecord],
+        deduped: list[PostRecord],
+        seen_texts: set[str],
+        fetch_budget: int,
+    ) -> bool:
+        """Append unseen posts into deduped and return True once fetch_budget is filled."""
+        for item in batch:
+            if item.text in seen_texts:
+                continue
+            seen_texts.add(item.text)
+            deduped.append(item)
+            if len(deduped) >= fetch_budget:
+                return True
+        return False
+
+    def _fetch_query_batch(
+        self,
+        client: Any,
+        query: str,
+        target: int,
+        is_primary: bool,
+        has_results: bool,
+    ) -> list[PostRecord]:
+        """Execute one Bluesky query, tolerating fallback failures once posts exist."""
+        try:
+            return self._search_single_query(client, query, min(target, 100))
+        except ExternalServiceError:
+            if is_primary or not has_results:
+                raise
+            logger.warning("Fallback Bluesky query failed; preserving collected posts.")
+            return []
+
+    @staticmethod
+    def _non_empty_queries(query_plan: QueryPlan) -> list[str]:
+        """Collect non-blank primary and fallback Bluesky search queries."""
+        queries: list[str] = []
+        for candidate in (query_plan.primary_query, *query_plan.fallback_queries):
+            if candidate.strip():
+                queries.append(candidate)
+        return queries
+
     def search(
         self,
         query_plan: QueryPlan,
@@ -70,29 +113,16 @@ class BlueskyClient:
 
         client = self._create_session_client(credentials)
         fetch_budget = min(max(limit * 2, limit), 100)
-        queries = [query_plan.primary_query, *query_plan.fallback_queries]
+        queries = self._non_empty_queries(query_plan)
         per_query = max(1, fetch_budget // max(1, len(queries)))
 
         deduped: list[PostRecord] = []
         seen_texts: set[str] = set()
-
         for idx, query in enumerate(queries):
-            if not query.strip():
-                continue
             target = fetch_budget if idx == 0 else per_query
-            try:
-                batch = self._search_single_query(client, query, min(target, 100))
-            except ExternalServiceError:
-                if idx == 0 or not deduped:
-                    raise
-                logger.warning("Fallback Bluesky query failed; preserving collected posts.")
-                continue
-            for item in batch:
-                if item.text not in seen_texts:
-                    seen_texts.add(item.text)
-                    deduped.append(item)
-                    if len(deduped) >= fetch_budget:
-                        return deduped
+            batch = self._fetch_query_batch(client, query, target, idx == 0, bool(deduped))
+            if self._append_unique_posts(batch, deduped, seen_texts, fetch_budget):
+                return deduped
             if idx == 0 and len(deduped) >= limit:
                 break
 

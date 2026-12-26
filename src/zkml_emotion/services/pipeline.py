@@ -192,15 +192,12 @@ class AnalysisService:
             max(1, limit or self._settings.default_post_limit),
             self._settings.max_post_limit,
         )
-
         _notify(progress_cb, 20, "Building search query plan")
         query_plan = self._query_builder.build_query_plan(question)
 
         _notify(progress_cb, 35, "Fetching public Bluesky posts")
         candidates = self._fetcher.search(
-            query_plan,
-            limit=effective_limit,
-            credentials=credentials,
+            query_plan, limit=effective_limit, credentials=credentials
         )
         head_spec = self._classifier.head_spec()
         if not candidates:
@@ -218,7 +215,6 @@ class AnalysisService:
 
         _notify(progress_cb, 70, f"Extracting features and executing {mode} backend")
         privacy_res = self._run_privacy_stage(ranked, mode, head_spec)
-
         _notify(progress_cb, 90, "Aggregating verified predictions")
         agg = self._classifier.aggregate_from_logits(ranked, privacy_res.logits)
         return AnalysisResult(
@@ -232,18 +228,23 @@ class AnalysisService:
             colors=agg.colors,
             emotions_data=agg.emotions_data,
             sample_posts=[post.text for post in ranked],
-            privacy={
-                "mode": privacy_res.mode,
-                "verified": privacy_res.verified,
-                "is_mock": privacy_res.is_mock,
-                "privacy_boundary": privacy_res.privacy_boundary,
-                "execution_ms": privacy_res.execution_ms,
-                "artifacts_digest": privacy_res.artifacts_digest,
-                "metadata": privacy_res.metadata,
-            },
+            privacy=_privacy_result_payload(privacy_res),
             classifier_profile=self._classifier.profile_name,
             head_architecture=head_spec.architecture,
         )
+
+
+def _privacy_result_payload(privacy_res: PrivacyExecutionResult) -> dict[str, Any]:
+    """Serialize PrivacyExecutionResult fields into the API privacy dict."""
+    return {
+        "mode": privacy_res.mode,
+        "verified": privacy_res.verified,
+        "is_mock": privacy_res.is_mock,
+        "privacy_boundary": privacy_res.privacy_boundary,
+        "execution_ms": privacy_res.execution_ms,
+        "artifacts_digest": privacy_res.artifacts_digest,
+        "metadata": privacy_res.metadata,
+    }
 
 
 def result_to_dict(result: AnalysisResult) -> dict[str, Any]:

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 import numpy as np
 from huggingface_hub import snapshot_download
@@ -97,6 +97,36 @@ def _build_post_breakdown(
     return dominant, canonical_scores, breakdown
 
 
+def _empty_aggregate_predictions() -> AggregatePredictions:
+    """Return an empty AggregatePredictions payload when zero posts are provided."""
+    empty_counts = dict.fromkeys(EMOTION_LABELS, 0)
+    return AggregatePredictions(
+        overall_emotion="neutral",
+        emotion_counts=empty_counts,
+        emotion_scores=dict.fromkeys(EMOTION_LABELS, 0.0),
+        colors=[EMOTION_COLORS[label] for label in empty_counts],
+        emotions_data=[],
+    )
+
+
+def _accumulate_post_breakdowns(
+    posts: Sequence[PostRecord],
+    probs: np.ndarray,
+    labels: tuple[str, ...],
+) -> tuple[dict[str, int], dict[str, float], list[PostEmotionBreakdown]]:
+    """Aggregate per-post breakdowns, dominant counts, and summed probabilities."""
+    counts = dict.fromkeys(EMOTION_LABELS, 0)
+    totals = dict.fromkeys(EMOTION_LABELS, 0.0)
+    breakdowns: list[PostEmotionBreakdown] = []
+    for idx, (post, row) in enumerate(zip(posts, probs, strict=True)):
+        dominant, canonical_scores, breakdown = _build_post_breakdown(idx, post, row, labels)
+        counts[dominant] += 1
+        for label in EMOTION_LABELS:
+            totals[label] += canonical_scores[label]
+        breakdowns.append(breakdown)
+    return counts, totals, breakdowns
+
+
 def aggregate_predictions(
     posts: Sequence[PostRecord],
     logits: np.ndarray,
@@ -104,34 +134,19 @@ def aggregate_predictions(
 ) -> AggregatePredictions:
     """Aggregate (N, 7) logits into deterministic emotion distributions without index bugs."""
     if len(posts) == 0:
-        empty_counts = {label: 0 for label in EMOTION_LABELS}
-        return AggregatePredictions(
-            overall_emotion="neutral",
-            emotion_counts=empty_counts,
-            emotion_scores={label: 0.0 for label in EMOTION_LABELS},
-            colors=[EMOTION_COLORS[label] for label in empty_counts],
-            emotions_data=[],
-        )
+        return _empty_aggregate_predictions()
 
     probs = softmax(np.asarray(logits, dtype=np.float32))
-    if probs.ndim != 2 or probs.shape[0] != len(posts) or probs.shape[1] != len(labels):
+    if probs.shape != (len(posts), len(labels)):
         raise ModelLoadError(
             f"Logits shape {probs.shape} does not match ({len(posts)}, {len(labels)})."
         )
 
-    counts = {label: 0 for label in EMOTION_LABELS}
-    totals = {label: 0.0 for label in EMOTION_LABELS}
-    breakdowns: list[PostEmotionBreakdown] = []
-
-    for idx, (post, row) in enumerate(zip(posts, probs, strict=True)):
-        dominant, canonical_scores, breakdown = _build_post_breakdown(idx, post, row, labels)
-        counts[dominant] += 1
-        for label in EMOTION_LABELS:
-            totals[label] += canonical_scores[label]
-        breakdowns.append(breakdown)
-
+    counts, totals, breakdowns = _accumulate_post_breakdowns(posts, probs, labels)
     post_total = float(len(posts))
-    mean_scores = {label: round(totals[label] / post_total, 6) for label in EMOTION_LABELS}
+    mean_scores = {}
+    for label in EMOTION_LABELS:
+        mean_scores[label] = round(totals[label] / post_total, 6)
     overall = max(EMOTION_LABELS, key=lambda label: (counts[label], mean_scores[label]))
     return AggregatePredictions(
         overall_emotion=overall,
@@ -231,10 +246,15 @@ class TransformerEmotionClassifier:
             self._revision = revision
             self._torch = torch
             self._device = torch.device("cpu")
-            self._tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision)
+            self._tokenizer = AutoTokenizer.from_pretrained(
+                model_id,
+                revision=revision,
+                trust_remote_code=False,
+            )
             self._model = AutoModelForSequenceClassification.from_pretrained(
                 model_id,
                 revision=revision,
+                trust_remote_code=False,
             )
             self._model.to(self._device)
             self._model.eval()
@@ -283,11 +303,8 @@ class TransformerEmotionClassifier:
             profile_name=base_spec.profile_name,
         )
 
-    def encode(self, texts: Sequence[str]) -> np.ndarray:
-        """Encode texts into normalized 768-dim CLS embeddings for semantic reranking."""
-        if not texts:
-            return np.empty((0, self._head_spec.input_dim), dtype=np.float32)
-        torch = self._torch
+    def _forward_roberta_cls(self, texts: Sequence[str]) -> Any:
+        """Tokenize texts and return frozen [CLS] hidden states inside no_grad."""
         tokens = self._tokenizer(
             list(texts),
             padding=True,
@@ -295,9 +312,15 @@ class TransformerEmotionClassifier:
             max_length=512,
             return_tensors="pt",
         ).to(self._device)
-        with torch.no_grad():
+        with self._torch.no_grad():
             outputs = self._model.roberta(**tokens)
-            cls = outputs.last_hidden_state[:, 0, :].cpu().numpy().astype(np.float32)
+            return outputs.last_hidden_state[:, 0, :]
+
+    def encode(self, texts: Sequence[str]) -> np.ndarray:
+        """Encode texts into normalized 768-dim CLS embeddings for semantic reranking."""
+        if not texts:
+            return np.empty((0, self._head_spec.input_dim), dtype=np.float32)
+        cls = self._forward_roberta_cls(texts).cpu().numpy().astype(np.float32)
         norms = np.linalg.norm(cls, axis=1, keepdims=True)
         return cls / np.where(norms > 1e-12, norms, 1.0)
 
@@ -305,18 +328,9 @@ class TransformerEmotionClassifier:
         """Extract 768-dim post-dense/tanh hidden states matching out_proj input."""
         if not texts:
             return np.empty((0, self._head_spec.input_dim), dtype=np.float32)
-        torch = self._torch
-        tokens = self._tokenizer(
-            list(texts),
-            padding=True,
-            truncation=True,
-            max_length=512,
-            return_tensors="pt",
-        ).to(self._device)
-        with torch.no_grad():
-            outputs = self._model.roberta(**tokens)
-            cls = outputs.last_hidden_state[:, 0, :]
-            projected = torch.tanh(self._model.classifier.dense(cls))
+        with self._torch.no_grad():
+            cls = self._forward_roberta_cls(texts)
+            projected = self._torch.tanh(self._model.classifier.dense(cls))
         return projected.cpu().numpy().astype(np.float32)
 
     def head_spec(self) -> ClassificationHeadSpec:

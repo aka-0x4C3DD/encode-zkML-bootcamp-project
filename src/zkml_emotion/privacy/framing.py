@@ -37,6 +37,19 @@ def pack_frames(frames: Sequence[bytes]) -> bytes:
     return b"".join(chunks)
 
 
+def _read_single_frame(payload: bytes, offset: int) -> tuple[bytes, int]:
+    """Decode one ZKF1 length-prefixed frame from payload at offset."""
+    if offset + _LEN_STRUCT.size > len(payload):
+        raise PrivacyBackendError("Truncated frame length prefix in ciphertext payload.")
+    (frame_len,) = _LEN_STRUCT.unpack_from(payload, offset)
+    offset += _LEN_STRUCT.size
+    if frame_len > MAX_SINGLE_FRAME_BYTES:
+        raise PrivacyBackendError("Ciphertext frame length exceeds safety cap.")
+    if offset + frame_len > len(payload):
+        raise PrivacyBackendError("Truncated frame body in ciphertext payload.")
+    return payload[offset : offset + frame_len], offset + frame_len
+
+
 def unpack_frames(payload: bytes) -> list[bytes]:
     """Decode and validate a ZKF1 binary frame payload safely."""
     if len(payload) < _HEADER_STRUCT.size:
@@ -53,16 +66,8 @@ def unpack_frames(payload: bytes) -> list[bytes]:
     offset = _HEADER_STRUCT.size
     frames: list[bytes] = []
     for _ in range(count):
-        if offset + _LEN_STRUCT.size > len(payload):
-            raise PrivacyBackendError("Truncated frame length prefix in ciphertext payload.")
-        (frame_len,) = _LEN_STRUCT.unpack_from(payload, offset)
-        offset += _LEN_STRUCT.size
-        if frame_len > MAX_SINGLE_FRAME_BYTES:
-            raise PrivacyBackendError("Ciphertext frame length exceeds safety cap.")
-        if offset + frame_len > len(payload):
-            raise PrivacyBackendError("Truncated frame body in ciphertext payload.")
-        frames.append(payload[offset : offset + frame_len])
-        offset += frame_len
+        frame, offset = _read_single_frame(payload, offset)
+        frames.append(frame)
 
     if offset != len(payload):
         raise PrivacyBackendError("Trailing unexpected bytes after ciphertext frames.")
