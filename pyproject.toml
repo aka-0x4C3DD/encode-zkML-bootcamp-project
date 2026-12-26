@@ -7,7 +7,7 @@ name = "zkml-emotion"
 version = "1.0.0"
 description = "Privacy-preserving Bluesky emotion analysis with Model2Vec potion-base-8M, TenSEAL CKKS FHE, and EZKL Halo2 ZKP"
 readme = "README.md"
-requires-python = ">=3.12,<3.14"
+requires-python = ">=3.12,<3.15"
 license = { file = "LICENSE" }
 dependencies = [
     "atproto>=0.0.55,<1.0",
@@ -58,7 +58,7 @@ packages = ["src/zkml_emotion"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py313"
+target-version = "py314"
 src = ["src", "tests", "scripts"]
 
 [tool.ruff.lint]
@@ -77,7 +77,7 @@ convention = "google"
 "run_web_app.py" = ["D100"]
 
 [tool.mypy]
-python_version = "3.13"
+python_version = "3.14"
 ignore_missing_imports = true
 check_untyped_defs = true
 warn_unused_ignores = true

@@ -88,7 +88,7 @@ def test_python_and_numpy_abi_compatibility_across_backends(tmp_path: Path) -> N
     repo_root = Path(__file__).resolve().parents[2]
     pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
     project = pyproject["project"]
-    assert project["requires-python"] == ">=3.12,<3.14"
+    assert project["requires-python"] == ">=3.12,<3.15"
     assert any(dep.startswith("numpy>=2.5.5") for dep in project["dependencies"])
     extras = project["optional-dependencies"]
     assert {"fhe", "zkp", "transformers", "all"} <= set(extras)
@@ -155,3 +155,16 @@ def test_verify_runtime_compatibility_rejects_unsupported_versions(
         monkeypatch.setattr(np, "__version__", bad_ver)
         with pytest.raises(RuntimeError, match="NumPy version"):
             verify_runtime_compatibility()
+
+
+def test_python_314_ssot_consistency() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    assert (repo_root / ".python-version").read_text(encoding="utf-8").strip() == "3.14"
+
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["requires-python"] == ">=3.12,<3.15"
+    assert pyproject["tool"]["ruff"]["target-version"] == "py314"
+    assert pyproject["tool"]["mypy"]["python_version"] == "3.14"
+
+    lock_data = tomllib.loads((repo_root / "uv.lock").read_text(encoding="utf-8"))
+    assert lock_data["requires-python"] == ">=3.12, <3.15"
