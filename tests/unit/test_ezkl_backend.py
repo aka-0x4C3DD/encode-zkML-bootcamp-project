@@ -1,3 +1,5 @@
+import os
+import time
 from pathlib import Path
 
 import numpy as np
@@ -5,10 +7,24 @@ import pytest
 from tests.conftest import make_synthetic_head_spec
 
 from zkml_emotion.domain.exceptions import PrivacyBackendError
+from zkml_emotion.domain.models import EMOTION_LABELS, ClassificationHeadSpec
 from zkml_emotion.ml.head import forward_head
 from zkml_emotion.privacy.baseline import PlaintextBaselineBackend
 from zkml_emotion.privacy.mock_zk import MockZKBackend
 from zkml_emotion.privacy.zk_ezkl import EZKLBackend
+
+
+def _slow_spawn_prove_worker(
+    _input_path: str,
+    _circuit_path: str,
+    witness_path: str,
+    _vk_path: str,
+    _pk_path: str,
+    _srs_path: str,
+    _proof_path: str,
+) -> None:
+    time.sleep(1.5)
+    Path(witness_path).write_text("late", encoding="utf-8")
 
 
 def test_plaintext_and_mock_zk_report_honest_flags(tmp_path: Path) -> None:
@@ -88,8 +104,6 @@ def test_ezkl_backend_rejects_mid_execution_vk_swap_and_timeout(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import time
-
     spec = make_synthetic_head_spec(tmp_path)
     backend = EZKLBackend(max_zkp_posts=2, timeout_sec=10.0)
     art_dir = tmp_path / "ezkl_art_swap"
@@ -106,12 +120,46 @@ def test_ezkl_backend_rejects_mid_execution_vk_swap_and_timeout(
         backend.execute(x, spec, art_dir, tmp_path / "job_swap")
 
     backend.prepare(spec, art_dir)
-    slow_backend = EZKLBackend(max_zkp_posts=2, timeout_sec=0.05)
-
-    def slow_prove(**kwargs):
-        time.sleep(0.25)
-        return ([0.1] * 7, {"sample_idx": 0, "verified": True})
-
-    monkeypatch.setattr(slow_backend, "_prove_single_sample", slow_prove)
+    repo_root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("PYTHONPATH", f"{repo_root}{os.pathsep}{repo_root / 'src'}")
+    slow_backend = EZKLBackend(
+        max_zkp_posts=2,
+        timeout_sec=0.08,
+        prove_worker=_slow_spawn_prove_worker,
+    )
+    job_slow = tmp_path / "job_slow"
     with pytest.raises(PrivacyBackendError, match="timeout budget"):
-        slow_backend.execute(x, spec, art_dir, tmp_path / "job_slow")
+        slow_backend.execute(x, spec, art_dir, job_slow)
+    assert not (job_slow / "sample_0" / "witness.json").exists()
+
+
+def test_ezkl_invalidates_when_profile_or_linear_weights_change(tmp_path: Path) -> None:
+    rng = np.random.default_rng(seed=11)
+    hartmann = ClassificationHeadSpec(
+        architecture="linear",
+        input_dim=64,
+        output_dim=7,
+        labels=EMOTION_LABELS,
+        w1=rng.normal(0.0, 0.05, size=(7, 64)).astype(np.float32),
+        b1=np.zeros((7,), dtype=np.float32),
+        profile_name="distilroberta_hartmann",
+    )
+    twitter = ClassificationHeadSpec(
+        architecture="linear",
+        input_dim=64,
+        output_dim=7,
+        labels=EMOTION_LABELS,
+        w1=rng.normal(0.0, 0.05, size=(7, 64)).astype(np.float32),
+        b1=np.zeros((7,), dtype=np.float32),
+        profile_name="twitter_roberta",
+    )
+    art_dir = tmp_path / "ezkl_lin"
+    EZKLBackend(classifier_profile="distilroberta_hartmann").prepare(hartmann, art_dir)
+
+    switched = EZKLBackend(classifier_profile="twitter_roberta")
+    assert switched.is_prepared(twitter, art_dir) is False
+    with pytest.raises(PrivacyBackendError):
+        switched.execute(np.zeros((1, 64), dtype=np.float32), twitter, art_dir, tmp_path / "j_sw")
+
+    reused_profile_diff_weights = EZKLBackend(classifier_profile="distilroberta_hartmann")
+    assert reused_profile_diff_weights.is_prepared(twitter, art_dir) is False

@@ -25,7 +25,7 @@ from zkml_emotion.io_safe import (
     write_bytes_artifact,
     write_json_artifact,
 )
-from zkml_emotion.ml.head import compute_file_sha256
+from zkml_emotion.ml.head import compute_file_sha256, compute_head_fingerprint
 from zkml_emotion.privacy.framing import pack_frames, unpack_frames
 
 _MANIFEST_NAME = "fhe.prepared.json"
@@ -204,6 +204,7 @@ class TenSEALFHEBackend:
 
         pub_sha = compute_file_sha256(pub_path)
         sec_sha = compute_file_sha256(sec_path)
+        head_fp = compute_head_fingerprint(head_spec)
         manifest = {
             "backend": self.mode,
             "classifier_profile": self._classifier_profile,
@@ -211,6 +212,7 @@ class TenSEALFHEBackend:
             "input_dim": head_spec.input_dim,
             "output_dim": head_spec.output_dim,
             "head_manifest_sha256": head_spec.manifest_sha256,
+            "head_fingerprint": head_fp,
             "public_context_sha256": pub_sha,
             "secret_context_sha256": sec_sha,
         }
@@ -246,10 +248,12 @@ class TenSEALFHEBackend:
             return False
 
         return (
-            data.get("architecture") == head_spec.architecture
+            data.get("classifier_profile") == self._classifier_profile
+            and data.get("architecture") == head_spec.architecture
             and data.get("input_dim") == head_spec.input_dim
             and data.get("output_dim") == head_spec.output_dim
             and data.get("head_manifest_sha256") == head_spec.manifest_sha256
+            and data.get("head_fingerprint") == compute_head_fingerprint(head_spec)
             and data.get("public_context_sha256") == compute_file_sha256(pub_path)
             and data.get("secret_context_sha256") == compute_file_sha256(sec_path)
         )

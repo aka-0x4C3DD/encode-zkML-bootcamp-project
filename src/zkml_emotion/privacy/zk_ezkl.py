@@ -5,11 +5,9 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import multiprocessing
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FutureTimeoutError
-from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +27,7 @@ from zkml_emotion.io_safe import (
     resolve_contained_path,
     write_json_artifact,
 )
-from zkml_emotion.ml.head import compute_file_sha256
+from zkml_emotion.ml.head import compute_file_sha256, compute_head_fingerprint
 from zkml_emotion.ml.onnx_exporter import export_head_to_onnx
 
 _MANIFEST_NAME = "ezkl.prepared.json"
@@ -65,11 +63,13 @@ class EZKLBackend:
         classifier_profile: ClassifierProfile = "potion_8m",
         max_zkp_posts: int = 8,
         timeout_sec: float = 60.0,
+        prove_worker: Callable[..., None] | None = None,
     ) -> None:
         """Initialize EZKL backend with per-job sample cap and proving timeout."""
         self._classifier_profile = classifier_profile
         self._max_zkp_posts = max_zkp_posts
         self._timeout_sec = timeout_sec
+        self._prove_worker = prove_worker or _ezkl_prove_worker
 
     def prepare(
         self,
@@ -136,6 +136,7 @@ class EZKLBackend:
             "input_dim": head_spec.input_dim,
             "output_dim": head_spec.output_dim,
             "head_manifest_sha256": head_spec.manifest_sha256,
+            "head_fingerprint": compute_head_fingerprint(head_spec),
             "digests": digests,
         }
         write_json_artifact(artifact_dir, _MANIFEST_NAME, manifest)
@@ -149,13 +150,12 @@ class EZKLBackend:
             details={"digests": digests, "max_zkp_posts": self._max_zkp_posts},
         )
 
-    def _load_verified_digests(
+    def _read_verified_manifest(
         self,
         head_spec: ClassificationHeadSpec,
         artifact_dir: Path,
     ) -> dict[str, str] | None:
-        """Load and verify existence and SHA-256 digests of all pinned EZKL artifacts."""
-        artifact_dir = Path(artifact_dir).resolve()
+        """Load manifest JSON and verify active classifier profile and head fingerprint."""
         manifest_path = resolve_contained_path(artifact_dir, _MANIFEST_NAME, create_base=False)
         if not manifest_path.is_file():
             return None
@@ -164,36 +164,33 @@ class EZKLBackend:
         except (OSError, json.JSONDecodeError):
             return None
 
-        if (
-            data.get("architecture") != head_spec.architecture
-            or data.get("input_dim") != head_spec.input_dim
-            or data.get("output_dim") != head_spec.output_dim
-            or data.get("head_manifest_sha256") != head_spec.manifest_sha256
-        ):
+        expected_meta = {
+            "classifier_profile": self._classifier_profile,
+            "architecture": head_spec.architecture,
+            "input_dim": head_spec.input_dim,
+            "output_dim": head_spec.output_dim,
+            "head_manifest_sha256": head_spec.manifest_sha256,
+            "head_fingerprint": compute_head_fingerprint(head_spec),
+        }
+        if any(data.get(key) != value for key, value in expected_meta.items()):
             return None
 
         digests = data.get("digests")
         if not isinstance(digests, dict):
             return None
+        return {k: v for k, v in digests.items() if isinstance(k, str) and isinstance(v, str)}
 
-        expected_files = (
-            ("onnx_sha256", _ONNX_NAME),
-            ("settings_sha256", _SETTINGS_NAME),
-            ("circuit_sha256", _CIRCUIT_NAME),
-            ("vk_sha256", _VK_NAME),
-            ("pk_sha256", _PK_NAME),
-            ("srs_sha256", _SRS_NAME),
-        )
-        verified: dict[str, str] = {}
-        for key, filename in expected_files:
-            path = resolve_contained_path(artifact_dir, filename, create_base=False)
-            expected_digest = digests.get(key)
-            if not isinstance(expected_digest, str) or not path.is_file():
-                return None
-            if expected_digest != compute_file_sha256(path):
-                return None
-            verified[key] = expected_digest
-        return verified
+    def _load_verified_digests(
+        self,
+        head_spec: ClassificationHeadSpec,
+        artifact_dir: Path,
+    ) -> dict[str, str] | None:
+        """Load and verify existence and SHA-256 digests of all pinned EZKL artifacts."""
+        artifact_dir = Path(artifact_dir).resolve()
+        digests = self._read_verified_manifest(head_spec, artifact_dir)
+        if digests is None:
+            return None
+        return _verify_artifact_digests(artifact_dir, digests)
 
     def is_prepared(
         self,
@@ -263,20 +260,19 @@ class EZKLBackend:
 
         for idx, row in enumerate(arr):
             remaining = self._timeout_sec - (time.perf_counter() - start)
-            sample_logits, summary = _run_with_deadline(
-                remaining,
-                partial(
-                    self._prove_single_sample,
-                    row=row,
-                    sample_idx=idx,
-                    output_dim=head_spec.output_dim,
-                    job_dir=job_dir,
-                    circuit_path=circuit_path,
-                    settings_path=settings_path,
-                    vk_path=vk_path,
-                    pk_path=pk_path,
-                    srs_path=srs_path,
-                ),
+            if remaining <= 0:
+                raise PrivacyBackendError("EZKL proving exceeded per-job timeout budget.")
+            sample_logits, summary = self._prove_single_sample(
+                row=row,
+                sample_idx=idx,
+                output_dim=head_spec.output_dim,
+                job_dir=job_dir,
+                circuit_path=circuit_path,
+                settings_path=settings_path,
+                vk_path=vk_path,
+                pk_path=pk_path,
+                srs_path=srs_path,
+                timeout_sec=remaining,
             )
             verified_logits.append(sample_logits)
             proof_summaries.append(summary)
@@ -320,6 +316,7 @@ class EZKLBackend:
         vk_path: Path,
         pk_path: Path,
         srs_path: Path,
+        timeout_sec: float | None = None,
     ) -> tuple[list[float], dict[str, Any]]:
         """Generate witness, Halo2 proof, and verify one feature vector."""
         sample_dir = resolve_contained_dir(job_dir, f"sample_{sample_idx}")
@@ -331,48 +328,100 @@ class EZKLBackend:
             "input.json",
             {"input_data": [row.astype(float).tolist()]},
         )
-        try:
-            _run_ezkl(
-                ezkl.gen_witness,
+        budget = self._timeout_sec if timeout_sec is None else timeout_sec
+        _run_prove_subprocess(
+            budget,
+            (
                 str(input_path),
                 str(circuit_path),
                 str(witness_path),
-                vk_path=str(vk_path),
-                srs_path=str(srs_path),
-            )
-            _run_ezkl(
-                ezkl.prove,
-                str(witness_path),
-                str(circuit_path),
+                str(vk_path),
                 str(pk_path),
-                proof_path=str(proof_path),
-                srs_path=str(srs_path),
-            )
-        except Exception as exc:
-            raise PrivacyBackendError(
-                f"EZKL proof generation failed on sample {sample_idx}."
-            ) from exc
+                str(srs_path),
+                str(proof_path),
+            ),
+            worker_fn=self._prove_worker,
+            sample_idx=sample_idx,
+        )
 
         verified = self.verify_proof_file(proof_path, settings_path, vk_path, srs_path)
         logits = _extract_verified_logits(proof_path, output_dim)
         return logits, {"sample_idx": sample_idx, "verified": verified}
 
 
-def _run_with_deadline[T](timeout_sec: float, fn: Callable[[], T]) -> T:
-    """Execute fn in a single worker thread bounded by timeout_sec."""
+def _verify_artifact_digests(artifact_dir: Path, digests: dict[str, str]) -> dict[str, str] | None:
+    """Verify existence and SHA-256 digests for all 6 required EZKL files."""
+    expected_files = (
+        ("onnx_sha256", _ONNX_NAME),
+        ("settings_sha256", _SETTINGS_NAME),
+        ("circuit_sha256", _CIRCUIT_NAME),
+        ("vk_sha256", _VK_NAME),
+        ("pk_sha256", _PK_NAME),
+        ("srs_sha256", _SRS_NAME),
+    )
+    verified: dict[str, str] = {}
+    for key, filename in expected_files:
+        path = resolve_contained_path(artifact_dir, filename, create_base=False)
+        expected_digest = digests.get(key)
+        if not expected_digest or not path.is_file():
+            return None
+        if expected_digest != compute_file_sha256(path):
+            return None
+        verified[key] = expected_digest
+    return verified
+
+
+def _ezkl_prove_worker(
+    input_path: str,
+    circuit_path: str,
+    witness_path: str,
+    vk_path: str,
+    pk_path: str,
+    srs_path: str,
+    proof_path: str,
+) -> None:
+    """Run EZKL witness generation and proving in an isolated child process."""
+    _run_ezkl(
+        ezkl.gen_witness,
+        input_path,
+        circuit_path,
+        witness_path,
+        vk_path=vk_path,
+        srs_path=srs_path,
+    )
+    _run_ezkl(
+        ezkl.prove,
+        witness_path,
+        circuit_path,
+        pk_path,
+        proof_path=proof_path,
+        srs_path=srs_path,
+    )
+
+
+def _run_prove_subprocess(
+    timeout_sec: float,
+    args: tuple[str, str, str, str, str, str, str],
+    *,
+    worker_fn: Callable[..., None],
+    sample_idx: int,
+) -> None:
+    """Execute worker_fn in a killable spawn process terminated on timeout."""
     if timeout_sec <= 0:
         raise PrivacyBackendError("EZKL proving exceeded per-job timeout budget.")
-    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ezkl-prove")
-    future = executor.submit(fn)
-    timed_out = False
-    try:
-        return future.result(timeout=timeout_sec)
-    except FutureTimeoutError as exc:
-        timed_out = True
-        future.cancel()
-        raise PrivacyBackendError("EZKL proving exceeded per-job timeout budget.") from exc
-    finally:
-        executor.shutdown(wait=not timed_out, cancel_futures=timed_out)
+    ctx = multiprocessing.get_context("spawn")
+    proc = ctx.Process(target=worker_fn, args=args)
+    proc.start()
+    proc.join(timeout=timeout_sec)
+    if proc.is_alive():
+        proc.terminate()
+        proc.join(timeout=2.0)
+        if proc.is_alive():
+            proc.kill()
+            proc.join()
+        raise PrivacyBackendError("EZKL proving exceeded per-job timeout budget.")
+    if proc.exitcode != 0:
+        raise PrivacyBackendError(f"EZKL proof generation failed on sample {sample_idx}.")
 
 
 def _build_calibration_sample(input_dim: int) -> np.ndarray:

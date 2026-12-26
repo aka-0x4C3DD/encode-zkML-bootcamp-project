@@ -93,6 +93,42 @@ def test_twitter_projection_matrix_maps_11_labels_to_canonical_7() -> None:
     assert proj[4, 4] < 0.0
 
 
+def test_linear_head_fingerprint_changes_with_profile_or_weights() -> None:
+    from zkml_emotion.ml.head import compute_head_fingerprint
+
+    base = ClassificationHeadSpec(
+        architecture="linear",
+        input_dim=8,
+        output_dim=7,
+        labels=EMOTION_LABELS,
+        w1=np.zeros((7, 8), dtype=np.float32),
+        b1=np.zeros((7,), dtype=np.float32),
+        profile_name="distilroberta_hartmann",
+    )
+    other_profile = ClassificationHeadSpec(
+        architecture="linear",
+        input_dim=8,
+        output_dim=7,
+        labels=EMOTION_LABELS,
+        w1=np.zeros((7, 8), dtype=np.float32),
+        b1=np.zeros((7,), dtype=np.float32),
+        profile_name="twitter_roberta",
+    )
+    modified_w = np.zeros((7, 8), dtype=np.float32)
+    modified_w[0, 0] = 1.0
+    other_weights = ClassificationHeadSpec(
+        architecture="linear",
+        input_dim=8,
+        output_dim=7,
+        labels=EMOTION_LABELS,
+        w1=modified_w,
+        b1=np.zeros((7,), dtype=np.float32),
+        profile_name="distilroberta_hartmann",
+    )
+    assert compute_head_fingerprint(base) != compute_head_fingerprint(other_profile)
+    assert compute_head_fingerprint(base) != compute_head_fingerprint(other_weights)
+
+
 def test_potion_classifier_with_mocked_encoder_and_factories(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

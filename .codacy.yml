@@ -40,3 +40,5 @@ exclude_paths:
   - "graphify-out/**"
   - ".qlty/**"
   - "src/zkml_emotion/ml/assets/**"
+  - "requirements.txt"
+  - "uv.lock"

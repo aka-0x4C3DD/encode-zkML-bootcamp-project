@@ -21,7 +21,11 @@ from zkml_emotion.domain.models import (
     PostEmotionBreakdown,
     PostRecord,
 )
-from zkml_emotion.ml.head import load_head_spec_from_npz, softmax
+from zkml_emotion.ml.head import (
+    compute_head_fingerprint,
+    load_head_spec_from_npz,
+    softmax,
+)
 
 _ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 DEFAULT_HEAD_NPZ = _ASSETS_DIR / "potion_emotion_head_v1.npz"
@@ -217,6 +221,8 @@ class TransformerEmotionClassifier:
             ) from exc
 
         try:
+            self._model_id = model_id
+            self._revision = revision
             self._torch = torch
             self._device = torch.device("cpu")
             self._tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision)
@@ -250,14 +256,25 @@ class TransformerEmotionClassifier:
             b1 = (proj @ raw_b).astype(np.float32)
             b1[EMOTION_LABELS.index("neutral")] += 0.85
 
-        return ClassificationHeadSpec(
+        base_spec = ClassificationHeadSpec(
             architecture="linear",
             input_dim=int(w1.shape[1]),
             output_dim=len(EMOTION_LABELS),
             labels=EMOTION_LABELS,
             w1=w1,
             b1=b1,
+            manifest_sha256=f"{getattr(self, '_model_id', '')}@{getattr(self, '_revision', '')}",
             profile_name=self.profile_name,
+        )
+        return ClassificationHeadSpec(
+            architecture=base_spec.architecture,
+            input_dim=base_spec.input_dim,
+            output_dim=base_spec.output_dim,
+            labels=base_spec.labels,
+            w1=base_spec.w1,
+            b1=base_spec.b1,
+            manifest_sha256=compute_head_fingerprint(base_spec),
+            profile_name=base_spec.profile_name,
         )
 
     def encode(self, texts: Sequence[str]) -> np.ndarray:

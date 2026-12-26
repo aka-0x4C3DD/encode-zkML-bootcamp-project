@@ -1,3 +1,4 @@
+import os
 import stat
 from pathlib import Path
 
@@ -56,3 +57,13 @@ def test_io_safe_containment_and_private_mode_enforcement(tmp_path: Path) -> Non
     written = write_bytes_artifact(tmp_path, "secret.bin", b"new-secret", mode=0o600)
     assert written.read_bytes() == b"new-secret"
     assert stat.S_IMODE(written.stat().st_mode) == 0o600
+
+
+def test_io_safe_private_mode_fallback_without_fchmod(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delattr(os, "fchmod", raising=False)
+    target = write_bytes_artifact(tmp_path, "win_secret.bin", b"win-data", mode=0o600)
+    assert target.read_bytes() == b"win-data"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600

@@ -9,6 +9,7 @@ from hypothesis import strategies as st
 from tests.conftest import make_synthetic_head_spec
 
 from zkml_emotion.domain.exceptions import PrivacyBackendError
+from zkml_emotion.domain.models import EMOTION_LABELS, ClassificationHeadSpec
 from zkml_emotion.ml.head import forward_head
 from zkml_emotion.privacy.fhe_tenseal import (
     FHEClientKeyring,
@@ -106,6 +107,35 @@ def test_tenseal_backend_prepares_executes_and_fails_closed_on_tamper(tmp_path: 
     assert backend.is_prepared(spec, art_dir) is False
     with pytest.raises(PrivacyBackendError):
         backend.execute(features, spec, art_dir, job_dir)
+
+
+def test_tenseal_backend_invalidates_when_profile_or_linear_weights_change(tmp_path: Path) -> None:
+    rng = np.random.default_rng(seed=17)
+    lin_a = ClassificationHeadSpec(
+        architecture="linear",
+        input_dim=64,
+        output_dim=7,
+        labels=EMOTION_LABELS,
+        w1=rng.normal(0.0, 0.05, size=(7, 64)).astype(np.float32),
+        b1=np.zeros((7,), dtype=np.float32),
+        profile_name="distilroberta_hartmann",
+    )
+    lin_b = ClassificationHeadSpec(
+        architecture="linear",
+        input_dim=64,
+        output_dim=7,
+        labels=EMOTION_LABELS,
+        w1=rng.normal(0.0, 0.05, size=(7, 64)).astype(np.float32),
+        b1=np.zeros((7,), dtype=np.float32),
+        profile_name="twitter_roberta",
+    )
+    art_dir = tmp_path / "fhe_lin"
+    TenSEALFHEBackend(classifier_profile="distilroberta_hartmann").prepare(lin_a, art_dir)
+
+    switched = TenSEALFHEBackend(classifier_profile="twitter_roberta")
+    assert switched.is_prepared(lin_b, art_dir) is False
+    reused = TenSEALFHEBackend(classifier_profile="distilroberta_hartmann")
+    assert reused.is_prepared(lin_b, art_dir) is False
 
 
 _SHARED_SPEC = make_synthetic_head_spec()

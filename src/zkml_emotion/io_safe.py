@@ -54,7 +54,10 @@ def write_bytes_artifact(
     if mode is not None:
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
         try:
-            os.fchmod(fd, mode)
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, mode)
+            else:
+                os.chmod(target, mode)
             with os.fdopen(fd, "wb") as handle:
                 fd = -1
                 handle.write(content)

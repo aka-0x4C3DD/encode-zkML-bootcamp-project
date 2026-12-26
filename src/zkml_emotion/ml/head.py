@@ -24,6 +24,32 @@ def compute_file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def compute_head_fingerprint(spec: ClassificationHeadSpec) -> str:
+    """Compute deterministic SHA-256 fingerprint over head architecture, metadata, and weights."""
+    digest = hashlib.sha256()
+    header = json.dumps(
+        {
+            "profile_name": spec.profile_name,
+            "architecture": spec.architecture,
+            "input_dim": spec.input_dim,
+            "output_dim": spec.output_dim,
+            "labels": list(spec.labels),
+            "poly_coeffs": [float(c) for c in spec.poly_coeffs],
+            "manifest_sha256": spec.manifest_sha256,
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+    digest.update(header)
+    digest.update(b"\x00")
+    digest.update(np.asarray(spec.w1, dtype=np.float32).tobytes())
+    digest.update(np.asarray(spec.b1, dtype=np.float32).tobytes())
+    if spec.w2 is not None:
+        digest.update(np.asarray(spec.w2, dtype=np.float32).tobytes())
+    if spec.b2 is not None:
+        digest.update(np.asarray(spec.b2, dtype=np.float32).tobytes())
+    return digest.hexdigest()
+
+
 def softmax(logits: np.ndarray) -> np.ndarray:
     """Compute numerically stable row-wise softmax probabilities."""
     arr = np.asarray(logits, dtype=np.float64)
