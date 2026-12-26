@@ -35,9 +35,14 @@ function sanitizeHexColor(candidate, fallbackEmotion) {
 }
 
 const JOB_POLL_DEADLINE_MS = 900000;
-const JOB_POLL_BASE_INTERVAL_MS = 600;
-const JOB_POLL_SLOW_INTERVAL_MS = 1000;
+const JOB_POLL_BASE_INTERVAL_MS = 1000;
+const JOB_POLL_SLOW_INTERVAL_MS = 2000;
 const JOB_POLL_MAX_TRANSIENT_ERRORS = 5;
+const JOB_POLL_MAX_RATE_LIMIT_RETRIES = 12;
+const JOB_POLL_RATE_LIMIT_BASE_MS = 5000;
+const JOB_POLL_RATE_LIMIT_MAX_MS = 15000;
+const JOB_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+const JOB_POLL_PATH_RE = /^\/api\/v1\/jobs\/([A-Za-z0-9_-]{8,64})$/;
 
 function showAlert(message, kind, resumeHandler) {
     const alertBox = document.getElementById("formAlert");
@@ -111,17 +116,81 @@ function sleepMs(ms, signal) {
     });
 }
 
-async function fetchJobSnapshot(pollUrl, signal) {
-    const resp = await fetch(pollUrl, { headers: { Accept: "application/json" }, signal });
-    const data = await resp.json().catch(() => ({}));
-    return { resp, data };
+function extractSafeJobId(rawJobId, rawPollUrl) {
+    const direct = JOB_ID_RE.exec(String(rawJobId || ""));
+    if (direct) {
+        return direct[0];
+    }
+    const pathMatch = JOB_POLL_PATH_RE.exec(String(rawPollUrl || ""));
+    if (pathMatch) {
+        return pathMatch[1];
+    }
+    throw new Error("Invalid analysis job identifier.");
 }
 
-function handlePollHttpError(status, message, transientErrors) {
-    if (status >= 500 && transientErrors < JOB_POLL_MAX_TRANSIENT_ERRORS) {
-        return transientErrors + 1;
+function makeResumableError(message) {
+    const err = new Error(message);
+    err.canResume = true;
+    return err;
+}
+
+function parseRetryAfterMs(headerVal, rateLimitErrors) {
+    const sec = Number(headerVal);
+    if (Number.isFinite(sec) && sec > 0) {
+        return Math.min(Math.ceil(sec * 1000), JOB_POLL_RATE_LIMIT_MAX_MS);
     }
-    throw new Error(message || "Failed to fetch job status.");
+    const backoff = JOB_POLL_RATE_LIMIT_BASE_MS * Math.min(rateLimitErrors, 3);
+    return Math.min(backoff, JOB_POLL_RATE_LIMIT_MAX_MS);
+}
+
+async function fetchJobSnapshot(jobId, signal) {
+    const safeId = extractSafeJobId(jobId, "");
+    const encodedId = encodeURIComponent(safeId);
+    const resp = await fetch(`/api/v1/jobs/${encodedId}`, {
+        headers: { Accept: "application/json" },
+        signal,
+    });
+    const retryAfter = resp.headers ? resp.headers.get("Retry-After") : null;
+    const data = await resp.json().catch(() => ({}));
+    return { resp, retryAfter, data };
+}
+
+function handleRateLimitedResponse(snapshot, state) {
+    const nextRateErrors = state.rateLimitErrors + 1;
+    if (nextRateErrors > JOB_POLL_MAX_RATE_LIMIT_RETRIES) {
+        throw makeResumableError(
+            "Rate limit reached while polling; click 'Resume polling' to continue waiting."
+        );
+    }
+    return {
+        cancelled: false,
+        done: false,
+        result: null,
+        state: { transientErrors: state.transientErrors, rateLimitErrors: nextRateErrors },
+        retryDelayMs: parseRetryAfterMs(snapshot.retryAfter, nextRateErrors),
+    };
+}
+
+function handlePollHttpError(snapshot, state) {
+    const status = snapshot.resp.status;
+    if (status === 429) {
+        return handleRateLimitedResponse(snapshot, state);
+    }
+    if (status >= 500 && state.transientErrors < JOB_POLL_MAX_TRANSIENT_ERRORS) {
+        return {
+            cancelled: false,
+            done: false,
+            result: null,
+            state: { transientErrors: state.transientErrors + 1, rateLimitErrors: state.rateLimitErrors },
+            retryDelayMs: JOB_POLL_SLOW_INTERVAL_MS,
+        };
+    }
+    if (status >= 500) {
+        throw makeResumableError(
+            "Temporary server error while polling; click 'Resume polling' to continue waiting."
+        );
+    }
+    throw new Error(snapshot.data.error || "Failed to fetch job status.");
 }
 
 function applyPollSnapshot(snapshot) {
@@ -137,54 +206,65 @@ function applyPollSnapshot(snapshot) {
     return { done: false, result: null };
 }
 
-async function pollOnce(pollUrl, transientErrors, signal) {
+async function pollOnce(jobId, state, signal) {
+    const safeId = extractSafeJobId(jobId, "");
     let snapshot;
     try {
-        snapshot = await fetchJobSnapshot(pollUrl, signal);
+        snapshot = await fetchJobSnapshot(safeId, signal);
     } catch (_err) {
         if (isAborted(signal)) {
-            return { cancelled: true, done: false, result: null, transientErrors, retry: false };
+            return { cancelled: true, done: false, result: null, state, retryDelayMs: 0 };
         }
-        const nextErrors = transientErrors + 1;
+        const nextErrors = state.transientErrors + 1;
         if (nextErrors > JOB_POLL_MAX_TRANSIENT_ERRORS) {
-            throw new Error("Network error while polling analysis job.");
+            throw makeResumableError(
+                "Temporary network error while polling; click 'Resume polling' to continue waiting."
+            );
         }
-        return { cancelled: false, done: false, result: null, transientErrors: nextErrors, retry: true };
+        return {
+            cancelled: false,
+            done: false,
+            result: null,
+            state: { transientErrors: nextErrors, rateLimitErrors: state.rateLimitErrors },
+            retryDelayMs: JOB_POLL_SLOW_INTERVAL_MS,
+        };
     }
     if (!snapshot.resp.ok) {
-        const nextErrors = handlePollHttpError(
-            snapshot.resp.status,
-            snapshot.data.error,
-            transientErrors
-        );
-        return { cancelled: false, done: false, result: null, transientErrors: nextErrors, retry: true };
+        return handlePollHttpError(snapshot, state);
     }
     const outcome = applyPollSnapshot(snapshot);
-    return { cancelled: false, done: outcome.done, result: outcome.result, transientErrors: 0, retry: false };
+    return {
+        cancelled: false,
+        done: outcome.done,
+        result: outcome.result,
+        state: { transientErrors: 0, rateLimitErrors: 0 },
+        retryDelayMs: 0,
+    };
 }
 
 function computePollDelayMs(step, elapsed) {
-    return (step.retry || elapsed > 30000)
-        ? JOB_POLL_SLOW_INTERVAL_MS
-        : JOB_POLL_BASE_INTERVAL_MS;
+    if (step.retryDelayMs > 0) {
+        return step.retryDelayMs;
+    }
+    return elapsed > 15000 ? JOB_POLL_SLOW_INTERVAL_MS : JOB_POLL_BASE_INTERVAL_MS;
 }
 
-async function runPollLoop(pollUrl, signal) {
+async function runPollLoop(jobId, signal) {
     const startedAt = Date.now();
-    let transientErrors = 0;
+    let pollState = { transientErrors: 0, rateLimitErrors: 0 };
 
     while ((Date.now() - startedAt) < JOB_POLL_DEADLINE_MS) {
         if (isAborted(signal)) {
             return { ok: false, cancelled: true, canResume: false, message: "" };
         }
-        const step = await pollOnce(pollUrl, transientErrors, signal);
+        const step = await pollOnce(jobId, pollState, signal);
         if (step.cancelled) {
             return { ok: false, cancelled: true, canResume: false, message: "" };
         }
         if (step.done) {
             return { ok: true, cancelled: false, result: step.result };
         }
-        transientErrors = step.transientErrors;
+        pollState = step.state;
         await sleepMs(computePollDelayMs(step, Date.now() - startedAt), signal);
     }
     return {
@@ -195,14 +275,14 @@ async function runPollLoop(pollUrl, signal) {
     };
 }
 
-async function pollJob(pollUrl, signal) {
+async function pollJob(jobId, signal) {
     try {
-        return await runPollLoop(pollUrl, signal);
+        return await runPollLoop(jobId, signal);
     } catch (err) {
         return {
             ok: false,
             cancelled: false,
-            canResume: false,
+            canResume: Boolean(err && err.canResume),
             message: err instanceof Error ? err.message : "Analysis failed.",
         };
     }
@@ -436,23 +516,23 @@ document.addEventListener("DOMContentLoaded", () => {
         }
     }
 
-    function renderPollFailure(outcome, pollUrl) {
+    function renderPollFailure(outcome, jobId) {
         if (outcome.cancelled) {
             return;
         }
         const msg = outcome.message || "Analysis failed.";
-        if (outcome.canResume && pollUrl) {
+        if (outcome.canResume && jobId) {
             showAlert(msg, "warning", () => {
-                void runPollLifecycle(pollUrl);
+                void runPollLifecycle(jobId);
             });
             return;
         }
         showAlert(msg, "danger");
     }
 
-    function handlePollOutcome(outcome, pollUrl) {
+    function handlePollOutcome(outcome, jobId) {
         if (!outcome.ok) {
-            renderPollFailure(outcome, pollUrl);
+            renderPollFailure(outcome, jobId);
             return;
         }
         if (!outcome.result || !outcome.result.post_count) {
@@ -462,7 +542,7 @@ document.addEventListener("DOMContentLoaded", () => {
         renderResults(outcome.result);
     }
 
-    async function runPollLifecycle(pollUrl) {
+    async function runPollLifecycle(jobId) {
         abortActivePoll();
         const myGen = pollGeneration;
         const controller = new AbortController();
@@ -472,11 +552,11 @@ document.addEventListener("DOMContentLoaded", () => {
         submitBtn.disabled = true;
         loader.style.display = "block";
         try {
-            const outcome = await pollJob(pollUrl, controller.signal);
+            const outcome = await pollJob(jobId, controller.signal);
             if (myGen !== pollGeneration) {
                 return;
             }
-            handlePollOutcome(outcome, pollUrl);
+            handlePollOutcome(outcome, jobId);
         } catch (err) {
             if (myGen === pollGeneration) {
                 showAlert(err instanceof Error ? err.message : "Analysis failed.", "danger");
@@ -523,7 +603,8 @@ document.addEventListener("DOMContentLoaded", () => {
             if (!ok) {
                 throw new Error(data.error || "Failed to queue analysis.");
             }
-            await runPollLifecycle(data.poll_url);
+            const jobId = extractSafeJobId(data.job_id, data.poll_url);
+            await runPollLifecycle(jobId);
         } catch (err) {
             if (submitGen === pollGeneration) {
                 showAlert(err instanceof Error ? err.message : "Analysis failed.", "danger");
