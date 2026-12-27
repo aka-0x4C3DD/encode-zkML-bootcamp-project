@@ -1,91 +1,335 @@
-# Privacy-Preserving Bluesky Emotion Analysis (`zkml-emotion`)
+<div align="center">
 
-A modular, cryptographically sound Bluesky emotion-analysis platform combining **`minishlab/potion-base-8M`** static text embeddings, a distilled **2-layer polynomial MLP head (`256 -> 64 -> poly -> 7`)**, **TenSEAL CKKS FHE**, and **EZKL Halo2/KZG ZKP**.
+# zkml-emotion
+
+**Privacy-preserving Bluesky emotion analysis combining [`minishlab/potion-base-8M`](https://huggingface.co/minishlab/potion-base-8M) static embeddings, a distilled polynomial MLP (`256 -> 64 -> poly -> 7`), TenSEAL CKKS FHE, and EZKL Halo2/KZG ZKP.**
+
+[![CI](https://github.com/aka-0x4C3DD/encode-zkML-bootcamp-project/actions/workflows/ci.yml/badge.svg)](https://github.com/aka-0x4C3DD/encode-zkML-bootcamp-project/actions/workflows/ci.yml)
+[![Codecov](https://codecov.io/gh/aka-0x4C3DD/encode-zkML-bootcamp-project/branch/main/graph/badge.svg)](https://app.codecov.io/gh/aka-0x4C3DD/encode-zkML-bootcamp-project)
+[![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=aka-0x4C3DD_encode-zkML-bootcamp-project&metric=alert_status)](https://sonarcloud.io/dashboard?id=aka-0x4C3DD_encode-zkML-bootcamp-project)
+[![CodeFactor](https://www.codefactor.io/repository/github/aka-0x4c3dd/encode-zkML-bootcamp-project/badge)](https://www.codefactor.io/repository/github/aka-0x4c3dd/encode-zkML-bootcamp-project)
+[![Codacy](https://img.shields.io/badge/Codacy-Static_Analysis-24292e?logo=codacy&logoColor=white)](https://app.codacy.com/gh/aka-0x4C3DD/encode-zkML-bootcamp-project)
+[![Python 3.14](https://img.shields.io/badge/Python-3.14_(3.12--3.14)-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![License: Unlicense](https://img.shields.io/badge/License-Unlicense-blue.svg)](LICENSE)
+[![Security Policy](https://img.shields.io/badge/Security-Policy-2ea44f)](SECURITY.md)
+
+[Architecture](#architecture) · [Privacy Model](#privacy-and-verification-model) · [Quick Start](#quick-start) · [CLI & HTTP API](#cli-and-http-api) · [Configuration](#configuration) · [Security & Quality](#security-controls-and-quality-gates) · [License](#license)
+
+</div>
+
+`zkml-emotion` (`v1.0.0`) fetches and semantically reranks public Bluesky posts for a user question, encodes text into fixed-width vectors, and executes 7-class Ekman emotion classification (`anger`, `disgust`, `fear`, `joy`, `neutral`, `sadness`, `surprise`) across four explicit privacy modes: **TenSEAL CKKS FHE** (`fhe`), **EZKL Halo2/KZG ZKP** (`zkp`), **Plaintext baseline** (`plaintext`), and **Mock ZK** (`mock_zk`).
+
+> [!IMPORTANT]
+> **Honest Cryptographic & Privacy Boundaries**
+>
+> - **Single-node vs. Split-Client FHE (`fhe`)**: In single-node CLI/web mode, the server fetches **public** Bluesky posts and separates `FHEClientKeyring` (secret key, `0600`) from `FHEPublicEvaluator` (public context only, zero `.decrypt()` calls). In **Split-Client FHE** (`GET /api/v1/fhe/public-info`, `POST /api/v1/fhe/classify`), raw features and secret keys never leave the caller.
+> - **Verifiable Head Scope (`zkp`)**: `EZKLBackend` proves and verifies **only** the compact `[1, D] -> [1, 7]` classification head (`proof_scope: "classification_head_only"`), capped at `ZKML_MAX_ZKP_POSTS` (`8` default, `1..10`) per job. Bluesky retrieval, semantic reranking, and feature extraction run outside the Halo2 circuit.
+> - **Honest Non-Verifying Modes (`plaintext`, `mock_zk`)**: Both explicitly report `verified: false` (and `is_mock: true` for `mock_zk`) across CLI output, SVG charts, and API JSON responses.
 
 ---
 
-## Architecture Overview
+## Architecture
 
-```text
-User Question ─▶ BlueskyQueryBuilder (0 MB deterministic BM25 query)
-                        │
-                        ▼
-                 BlueskyClient (public.api.bsky.app fallback, timeouts/retries)
-                        │
-                        ▼
-                 SemanticPostReranker (potion-base-8M cosine similarity filter)
-                        │
-                        ▼
-                 EmotionClassifier (256-dim embeddings / optional 768-dim RoBERTa)
-                        │
-          ┌─────────────┼─────────────┬─────────────┐
-          ▼             ▼             ▼             ▼
-   TenSEALFHE      EZKLBackend    Plaintext     MockZK
-   (CKKS FHE)    (Halo2/KZG ZKP)  (Baseline)  (Dev/CI Only)
+### System Overview
+
+```mermaid
+flowchart TB
+    subgraph EP["Entrypoints (CLI & Web)"]
+        CLI["zkml-emotion CLI (export-model, prepare-backend, analyze, serve)"]
+        WEB["Flask + Gunicorn Web UI (create_app, CSRFProtect, app.js)"]
+        SPLIT["Split-Client FHE Caller (public-info & classify)"]
+    end
+
+    subgraph ORCH["Orchestration (Single-Worker In-Memory)"]
+        SVC["AnalysisService (services/pipeline.py)"]
+        JOBS["JobRunner (ThreadPoolExecutor: max_workers=2, max_queued=16)"]
+    end
+
+    subgraph ML["Ingestion & ML Pipeline"]
+        QB["BlueskyQueryBuilder (BM25 + tech acronyms, zero spaCy)"]
+        BSKY["BlueskyClient (atproto, public.api.bsky.app, retries=2)"]
+        RERANK["SemanticPostReranker (cosine similarity >= 0.12, min_keep=3)"]
+        ENC["EmotionClassifier (PotionEmotionClassifier / TransformerEmotionClassifier)"]
+        HEAD["ClassificationHeadSpec + ONNX Exporter (opset 14, ORT parity)"]
+    end
+
+    subgraph PB["Privacy Backends (4)"]
+        FHE["TenSEALFHEBackend (FHEClientKeyring + FHEPublicEvaluator, ZKF1)"]
+        ZKP["EZKLBackend (Halo2/KZG spawn prove + ezkl.verify)"]
+        BASE["PlaintextBaselineBackend (verified=false)"]
+        MOCK["MockZKBackend (is_mock=true, verified=false)"]
+    end
+
+    subgraph SEC["Artifacts & Security Layer"]
+        IO["io_safe.py (realpath + commonpath containment, 0600 keys)"]
+        ART["runtime_artifacts/ (models/, fhe/, ezkl/, results/)"]
+        LOG["SecretRedactingFilter (logging_config.py)"]
+    end
+
+    CLI --> SVC
+    WEB --> JOBS
+    JOBS --> SVC
+    SPLIT -->|"POST /api/v1/fhe/classify"| SVC
+
+    SVC --> QB --> BSKY --> RERANK --> ENC --> HEAD
+    SVC -->|"fhe"| FHE
+    SVC -->|"zkp"| ZKP
+    SVC -->|"plaintext"| BASE
+    SVC -->|"mock_zk"| MOCK
+
+    SVC -->|"Split-Client FHE"| FHE
+    HEAD --> IO
+    FHE --> IO
+    ZKP --> IO
+    IO --> ART
+    SVC -.-> LOG
 ```
 
-### Model & NLP Stack
+### Split-Client CKKS FHE Sequence
 
-| Component | Default Profile (`potion_8m`) | Optional Profiles (`[transformers]`) |
-| :--- | :--- | :--- |
-| **Query Planning** | `BlueskyQueryBuilder` (deterministic BM25 + `\b` acronyms; zero `spaCy`) | Same |
-| **Semantic Filter** | `SemanticPostReranker` (cosine similarity on encoder vectors) | Same |
-| **Text Encoder** | `minishlab/potion-base-8M` (`256`-dim, pinned HF SHA) | `distilroberta_hartmann` or `twitter_roberta` (`768`-dim) |
-| **Classification Head** | Distilled 2-layer polynomial MLP (`256 -> 64 -> 0.125z² + 0.5z -> 7`) | Linear `out_proj` (`768 -> 7`) |
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client as "Client (Local FHEClientKeyring)"
+    participant Web as "Flask API (routes.py + CSRFProtect)"
+    participant Svc as "AnalysisService"
+    participant Eval as "FHEPublicEvaluator (Zero Secret Key)"
+
+    Client->>Web: "GET /api/v1/fhe/public-info"
+    Web->>Svc: "classifier.head_spec()"
+    Web-->>Client: "200 JSON (architecture, input_dim, poly_coeffs, head_manifest_sha256)"
+
+    Note over Client: "Generate CKKS context (N=8192), strip secret key, encrypt features with ZKF1 framing"
+
+    Client->>Web: "POST /api/v1/fhe/classify (public_context_b64, encrypted_features_b64)"
+    Web->>Svc: "evaluate_split_client_fhe(pub_ctx, enc_features)"
+    Svc->>Eval: "evaluate_encrypted(public_context_bytes, payload, head_spec)"
+    Eval->>Eval: "Assert not eval_ctx.is_private() and unpack ZKF1 frames"
+    Eval->>Eval: "Homomorphic matmul + polyval(0.125*z^2 + 0.5*z) + matmul"
+    Eval-->>Svc: "ZKF1 encrypted_logits payload"
+    Svc-->>Web: "encrypted_logits bytes"
+    Web-->>Client: "200 JSON (encrypted_logits_b64, evaluator_context_is_private=false, framing_format=ZKF1)"
+
+    Note over Client: "Decrypt ZKF1 logits locally using FHEClientKeyring.decrypt_predictions()"
+```
+
+### Async Web Job & EZKL Halo2 Proving Sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UI as "Browser UI (app.js)"
+    participant Web as "Flask API (routes.py)"
+    participant Runner as "JobRunner (TTL=900s)"
+    participant Svc as "AnalysisService"
+    participant EZKL as "EZKLBackend (spawn subprocess)"
+
+    UI->>Web: "POST /api/v1/analyze (X-CSRFToken, question, limit, privacy_backend=zkp)"
+    Web->>Runner: "submit(analyze_question)"
+    Runner-->>Web: "JobRecord (status=queued)"
+    Web-->>UI: "202 Accepted (job_id, poll_url)"
+
+    Runner->>Svc: "analyze_question(question, limit, backend_mode=zkp)"
+    Svc->>Svc: "BlueskyQueryBuilder -> BlueskyClient -> SemanticPostReranker"
+    Svc->>Svc: "Cap ranked posts to ZKML_MAX_ZKP_POSTS (1..10) and extract features"
+    Svc->>EZKL: "execute(features, head_spec, artifact_dir, tmp_job_dir)"
+    EZKL->>EZKL: "Verify SHA-256 digests in ezkl.prepared.json"
+
+    loop "Each post sample within ZKML_ZKP_TIMEOUT_SEC"
+        EZKL->>EZKL: "spawn _ezkl_prove_worker: gen_witness -> prove -> ezkl.verify()"
+    end
+
+    EZKL->>EZKL: "Re-check vk.key SHA-256 and read rescaled_outputs from proof.json"
+    EZKL-->>Svc: "PrivacyExecutionResult (verified=true, proof_scope=classification_head_only)"
+    Svc-->>Runner: "AnalysisResult payload"
+
+    UI->>Web: "POST /api/v1/jobs/status (job_id)"
+    Web-->>UI: "200 OK (status=completed, result, privacy metadata)"
+```
+
+### Model & Classification Head Profiles
+
+| Profile (`ZKML_CLASSIFIER_PROFILE`) | Encoder & Pinned Commit SHA | Dim | Head Architecture | Optional Extra |
+| :--- | :--- | :--- | :--- | :--- |
+| `potion_8m` (default) | [`minishlab/potion-base-8M`](https://huggingface.co/minishlab/potion-base-8M) (`bf8b056651a2c21b8d2565580b8569da283cab23`) | `256` | Distilled 2-layer poly MLP (`256 -> 64 -> 0.125z^2 + 0.5z -> 7`) | None (bundled) |
+| `distilroberta_hartmann` | [`j-hartmann/emotion-english-distilroberta-base`](https://huggingface.co/j-hartmann/emotion-english-distilroberta-base) (`0e1cd914e3d46199ed785853e12b57304e04178b`) | `768` | Linear `out_proj` (`768 -> 7`) | `[transformers]` |
+| `twitter_roberta` | [`cardiffnlp/twitter-roberta-base-emotion-multilabel-latest`](https://huggingface.co/cardiffnlp/twitter-roberta-base-emotion-multilabel-latest) (`30a56d88e47e493f08f93c786d49c526550b55b9`) | `768` | Deterministic `(7, 11)` projection over `out_proj` (`768 -> 7`) | `[transformers]` |
+
+<details>
+<summary>Repository Directory Layout (<code>src/zkml_emotion/</code>, <code>scripts/</code>, <code>tests/</code>)</summary>
+
+```text
+.
+├── src/
+│   ├── main.py                              # Backward-compatible CLI shim (main, visualize_emotions)
+│   └── zkml_emotion/
+│       ├── cli.py                           # zkml-emotion CLI & XML-escaped SVG chart renderer
+│       ├── config.py                        # Pydantic Settings (ZKML_*), Python >=3.12 & NumPy >=2.5.5 check
+│       ├── io_safe.py                       # realpath/commonpath artifact containment & 0600 key mode
+│       ├── logging_config.py                # SecretRedactingFilter scrubbing tokens/passwords/cookies
+│       ├── domain/
+│       │   ├── exceptions.py                # ZkmlError hierarchy (ConfigurationError, PrivacyBackendError, ...)
+│       │   └── models.py                    # EMOTION_LABELS, EMOTION_COLORS, ClassificationHeadSpec, AnalysisResult
+│       ├── ingestion/
+│       │   ├── bluesky.py                   # Thread-safe atproto BlueskyClient (AppView fallback, retries=2)
+│       │   ├── query_builder.py             # Deterministic BM25 & tech-acronym BlueskyQueryBuilder
+│       │   └── reranker.py                  # Cosine-similarity SemanticPostReranker
+│       ├── ml/
+│       │   ├── assets/                      # Bundled potion_emotion_head_v1.npz & .json (SHA-256 verified)
+│       │   ├── classifier.py                # PotionEmotionClassifier & TransformerEmotionClassifier
+│       │   ├── head.py                      # forward_head, softmax, allow_pickle=False NPZ loader
+│       │   └── onnx_exporter.py             # Fixed-shape [1, D] -> [1, 7] ONNX export & ORT parity check
+│       ├── privacy/
+│       │   ├── base.py & factory.py         # PrivacyBackend protocol & lazy backend factory
+│       │   ├── fhe_tenseal.py               # TenSEALFHEBackend, FHEClientKeyring, FHEPublicEvaluator
+│       │   ├── framing.py                   # ZKF1 length-prefixed binary framing (zero pickle)
+│       │   ├── zk_ezkl.py                   # EZKLBackend (compile, SHA-256 pin, spawn prove + ezkl.verify)
+│       │   ├── baseline.py                  # PlaintextBaselineBackend (verified=false)
+│       │   └── mock_zk.py                   # MockZKBackend (is_mock=true, verified=false)
+│       ├── services/
+│       │   ├── jobs.py                      # Bounded ThreadPoolExecutor JobRunner (TTL=900s)
+│       │   └── pipeline.py                  # AnalysisService end-to-end & Split-Client FHE orchestrator
+│       └── web/
+│           ├── __init__.py                  # create_app() with CSRFProtect, Flask-Limiter, strict CSP
+│           ├── routes.py                    # UI, /health, /api/v1/*, and legacy compatibility routes
+│           ├── schemas.py                   # Pydantic request schemas & strict base64 decoding
+│           ├── static/                      # css/styles.css & js/app.js (.textContent-only DOM updates)
+│           └── templates/index.html         # Bootstrap 5.3.3, Font Awesome 6.5.2, Chart.js 4.4.4 (SRI)
+├── scripts/
+│   ├── check-upstream-drift.sh              # Python SSOT, NumPy >=2.5.5, lock/requirements & SHA-pin checks
+│   └── distill_potion_head.py               # Teacher-student distillation script for potion_emotion_head_v1
+├── tests/
+│   ├── unit/                                # Unit & Hypothesis property tests (FHE, EZKL, ingestion, web)
+│   └── integration/                         # End-to-end Flask security, CSRF, job queue & Split-Client FHE tests
+├── Dockerfile                               # python:3.14-slim, non-root appuser, hash-verified wheels, Gunicorn
+├── pyproject.toml                           # Hatchling package metadata, Python >=3.12,<3.15, Ruff/Mypy/Coverage
+├── requirements.txt & uv.lock               # Locked dependencies with hashes
+├── run_web_app.py                           # Backward-compatible Flask entrypoint
+├── setup_and_run.sh & setup_and_run.bat     # Automated environment sync, backend prep & server startup
+└── SECURITY.md & screenshots/README.md      # Threat model, advisory reporting, and omitted screenshots note
+```
+
+</details>
 
 ---
 
-## Honest Privacy & Verification Boundaries
+## Privacy and Verification Model
 
-1. **Single-Node Web Mode (`PRIVACY_BACKEND=fhe`):**
-   - Server fetches **public** Bluesky posts and encodes features.
-   - `FHEClientKeyring` holds the secret CKKS key; `FHEPublicEvaluator` receives **only** the public evaluation context (`assert not eval_ctx.is_private()`) and executes the entire 2-layer polynomial MLP homomorphically with **zero `.decrypt()` calls**.
-   - Returned emotion counts and charts come directly from the decrypted FHE output logits.
-2. **Split-Client FHE Mode (`GET /api/v1/fhe/public-info`, `POST /api/v1/fhe/classify`):**
-   - Client encodes & encrypts features locally and sends only `public_context_b64` + `ZKF1`-framed ciphertexts (`encrypted_features_b64`).
-   - Server holds **no secret key**, evaluates homomorphically, and returns `encrypted_logits_b64` for client-side decryption.
-3. **Verifiable Head ZKP Mode (`PRIVACY_BACKEND=zkp`):**
-   - Exports the compact `[1, D] -> [1, 7]` classification head ONNX graph, pins `settings.json`, `circuit.ezkl`, `vk.key`, `pk.key`, and `kzg.srs` SHA-256 digests, and proves/verifies up to `ZKML_MAX_ZKP_POSTS` (default `8`) per job inside isolated temp directories.
-   - Returned predictions are bound to `proof.json` public outputs (`rescaled_outputs`). Note: feature extraction runs outside the Halo2 circuit.
-4. **Plaintext & Mock Modes (`plaintext`, `mock_zk`):**
-   - Explicitly report `verified: false` (and `is_mock: true` for `mock_zk`) in both CLI and web UI.
+| Backend (`ZKML_PRIVACY_BACKEND`) | Implementation | Cryptographic Scope & Pinned Artifacts | `verified` / `is_mock` | `privacy_boundary` |
+| :--- | :--- | :--- | :--- | :--- |
+| `fhe` (default) | `TenSEALFHEBackend` (`fhe_tenseal.py`) | CKKS (`poly_modulus_degree=8192`, `global_scale=2^30`, `mod_chain=[45,30,30,30,30,45]` for poly MLP or `[45,30,30,45]` for linear). `FHEClientKeyring` holds `client_keyring_context.ts` (`0600`); `FHEPublicEvaluator` uses only `public_context.ts` via `ZKF1` framing (`fhe.prepared.json`). | `verified: true` / `is_mock: false` | `"single_node_verifiable_fhe"` (or Split-Client API) |
+| `zkp` | `EZKLBackend` (`zk_ezkl.py`) | Exports `head_model.onnx`, calibrates (`calibration.json`), compiles Halo2/KZG circuit (`settings.json`, `circuit.ezkl`, `kzg.srs`, `vk.key`, `pk.key`), pins all 6 SHA-256 digests in `ezkl.prepared.json`, proves & verifies per sample in isolated `spawn` subprocesses (`proof.json`). | `verified: true` / `is_mock: false` | `"verifiable_head_zkp"` (`classification_head_only`) |
+| `plaintext` | `PlaintextBaselineBackend` (`baseline.py`) | Direct NumPy `forward_head` execution (`plaintext.prepared.json`); no encryption or proof. | `verified: false` / `is_mock: false` | `"plaintext_baseline"` |
+| `mock_zk` | `MockZKBackend` (`mock_zk.py`) | Computes real `forward_head` logits and writes SHA-256 input/output commitments to `mock_proof.json` (`mock_zk.prepared.json`); dev/UI testing only. | `verified: false` / `is_mock: true` | `"mock_non_cryptographic"` |
+
+> [!NOTE]
+> The default `potion_8m` head replaces non-polynomial activations with `0.125 * z^2 + 0.5 * z` (`poly_coeffs = (0.125, 0.5, 0.0)`), keeping multiplicative depth bounded for CKKS homomorphic evaluation and EZKL Halo2 arithmetic circuits.
+
+<details>
+<summary>Head Distillation Details (<code>scripts/distill_potion_head.py</code>)</summary>
+
+The bundled `src/zkml_emotion/ml/assets/potion_emotion_head_v1.npz` weights (SHA-256 `0f8283d6326458094848aad524e7e4c4a7ba5d7642fa367245d4cf96a5aa3503`) are distilled from pinned `mrm8488/goemotions` (`bd3ed9a7817b7a9f0742593ac893ab7b2dc2b996`) + curated social examples using `j-hartmann/emotion-english-distilroberta-base` teacher logits (`corpus_size=2450`, `val_accuracy=0.4103`, `teacher_agreement=0.5489`), trained with KL divergence, cross-entropy, and pre-activation bound regularization (`|z1| <= 3.0`).
+
+```bash
+uv pip install --torch-backend=cpu "torch>=2.5,<3.0" "transformers>=4.48,<6.0"
+uv run python scripts/distill_potion_head.py --samples-per-class 350 --epochs 450
+```
+
+</details>
 
 ---
 
 ## Quick Start
 
-### Using `uv` (Recommended, Python `>=3.12,<3.15`)
+**Prerequisites:** Python `>=3.12,<3.15` (`3.14` recommended, per `.python-version`) and [`uv`](https://docs.astral.sh/uv/) (or Docker).
+
+### Option A: `uv` Setup (Recommended)
 
 ```bash
-# 1. Sync environment with FHE + ZKP backends
+# 1. Install locked dependencies with FHE + ZKP backends
 uv sync --extra fhe --extra zkp
 
 # 2. Export fixed-shape ONNX head & prepare active privacy backend (fhe by default)
 uv run zkml-emotion export-model
 uv run zkml-emotion prepare-backend
 
-# 3. Run Gunicorn (1 worker + 4 threads when using in-memory JobRunner)
+# 3. Start Gunicorn (1 worker + 4 threads keeps in-memory JobRunner & rate limits coherent)
 uv run gunicorn --workers 1 --threads 4 --bind 127.0.0.1:5000 "zkml_emotion.web:create_app()"
 ```
 
-Or run the automated setup script:
+### Option B: Automated Setup Scripts
 
 ```bash
+# Linux / macOS (syncs [fhe,zkp], exports ONNX head, prepares backend, starts Gunicorn)
 ./setup_and_run.sh
 ```
 
-### CLI Usage
+On Windows, run `setup_and_run.bat` (installs `[fhe,zkp]` and launches `run_web_app.py`). Note that both setup scripts install `fhe` and `zkp` unconditionally from locked manifests.
+
+### Option C: Docker (`python:3.14-slim`)
 
 ```bash
-# Analyze public Bluesky posts with TenSEAL FHE and save chart
+docker build -t zkml-emotion .
+
+# Production mode requires ZKML_SECRET_KEY (>= 32 chars) and TLS termination (Secure cookies)
+docker run --rm -p 5000:5000 \
+  -e ZKML_SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')" \
+  -v "$(pwd)/runtime_artifacts:/app/runtime_artifacts" \
+  zkml-emotion
+```
+
+> [!WARNING]
+> **Production & Docker Operational Constraints**
+>
+> - **Single-worker Gunicorn**: `Dockerfile` and `setup_and_run.sh` run `--workers 1 --threads 4` because `JobRunner` and `Flask-Limiter` (`memory://`) store state in-process; multiple workers break async job polling.
+> - **Readiness & `/health`**: Prepare artifacts (`zkml-emotion prepare-backend`) and mount `/app/runtime_artifacts` before routing traffic so `GET /health` returns `200 {"status": "ready"}` instead of `503`.
+> - **Cookies & TLS**: `Dockerfile` sets `ZKML_ENV=production`, which enforces `SESSION_COOKIE_SECURE=True` (cannot be disabled via `ZKML_SESSION_COOKIE_SECURE=false` while `ZKML_ENV=production`). Terminate HTTPS/TLS in front of the container, or pass `-e ZKML_ENV=development` for local non-TLS HTTP testing.
+
+---
+
+## CLI and HTTP API
+
+### `zkml-emotion` CLI
+
+```bash
+# Verify prepared backend artifacts via exit code (0 = ready, 1 = unprepared)
+uv run zkml-emotion prepare-backend --backend fhe --check
+
+# Analyze public Bluesky posts with TenSEAL FHE and write an SVG chart
 uv run zkml-emotion analyze --question "How do people feel about Ethereum zkML?" --backend fhe --visualize
 
 # Prepare and verify with EZKL Halo2 ZKP (up to ZKML_MAX_ZKP_POSTS posts)
 ZKML_PRIVACY_BACKEND=zkp uv run zkml-emotion prepare-backend
 uv run zkml-emotion analyze --question "zero knowledge proofs" --backend zkp --limit 4
+
+# Start Flask development server (use Gunicorn for production)
+uv run zkml-emotion serve --host 127.0.0.1 --port 5000
 ```
 
-Optional Bluesky authentication uses `ZKML_BLUESKY_APP_PASSWORD` or `--prompt-password` (CLI `--password` is intentionally rejected so credentials never leak into process listings).
+| Subcommand | Key Flags & Defaults | Behavior |
+| :--- | :--- | :--- |
+| `export-model` | — | Exports `[1, D] -> [1, 7]` ONNX graph to `runtime_artifacts/models/emotion_head.onnx` + `.onnx.json` and verifies CPU ORT parity (`atol=1e-4`). |
+| `prepare-backend` | `--backend {fhe,zkp,mock_zk,plaintext}`, `--check` | Generates and SHA-256-pins backend artifacts; `--check` exits `0` iff manifest & digests verify. |
+| `analyze` | `--question TEXT` (req), `--limit 20`, `--backend`, `--username`, `--prompt-password`, `--visualize` | Runs full pipeline. `--visualize` writes an XML-escaped SVG bar chart to `runtime_artifacts/results/emotion_analysis.svg`. |
+| `serve` | `--host` (default `ZKML_FLASK_HOST`), `--port` (default `ZKML_FLASK_PORT`) | Lazily constructs `create_app()` and starts the Flask dev server. |
+
+Bluesky authentication accepts `ZKML_BLUESKY_APP_PASSWORD` or `--prompt-password`; passing `--password` on the CLI is intentionally rejected (exits `2`) so credentials never appear in process listings.
+
+### HTTP API Endpoints
+
+| Method & Path | Rate Limit & Auth | Purpose & Response |
+| :--- | :--- | :--- |
+| `GET /` | `120/min` | Renders the web UI (`templates/index.html`, SRI-pinned CDN assets, `<meta name="csrf-token">`). |
+| `GET /health` | `120/min` | Lazily initializes `AnalysisService` and checks `is_backend_prepared()` (`200` `ready` or `503` `unprepared`/`degraded`). |
+| `POST /api/v1/analyze` | `20/min`, CSRF | Validates `AnalyzeRequest` and queues async job (`202` with `job_id`, `poll_url`); pass `?wait=true` for synchronous `200`. |
+| `GET /api/v1/jobs/<job_id>` | `120/min` | Polls async job state (`queued`, `running`, `completed`, `failed`; `200` or `404`). |
+| `POST /api/v1/jobs/status` | `120/min`, CSRF | Constant-URL CSRF-protected job status polling (`JobStatusRequest`, used by `app.js`). |
+| `GET /api/v1/fhe/public-info` | `120/min` | Exposes `classifier_profile`, `head_architecture`, `input_dim`, `output_dim`, `labels`, `poly_coeffs`, `head_manifest_sha256`. |
+| `POST /api/v1/fhe/classify` | `20/min`, CSRF | Evaluates `public_context_b64` + `ZKF1`-framed `encrypted_features_b64` (`<= 128 MiB` chars); rejects private contexts (`400`). |
+| `POST /api/v1/auth/test` | `10/min`, CSRF | Verifies optional Bluesky credentials without logging secrets (`200` or `401`). |
+| `POST /analyze`, `/generate_proof`, `/test_auth` | `20/min` / `120/min` / `10/min`, CSRF | Legacy synchronous/session-backed compatibility endpoints. |
+
+**Error Status Mapping:** `400` (invalid Pydantic schema, malformed base64, missing/invalid CSRF token, or private CKKS context in Split-Client FHE), `401` (Bluesky authentication failure), `404` (expired/unknown `job_id` or zero matching posts), `422` (`PrivacyBackendError`), `429` (`JobQueueFullError` or `Flask-Limiter`), `502` (`ExternalServiceError` from Bluesky), `503` (unprepared or degraded backend on `/health`).
 
 ---
 
@@ -93,14 +337,68 @@ Optional Bluesky authentication uses `ZKML_BLUESKY_APP_PASSWORD` or `--prompt-pa
 
 Copy `.env.example` to `.env` and adjust as needed (`ZKML_` prefix):
 
-- `ZKML_ENV`: `development` | `testing` | `production` (`production` requires `ZKML_SECRET_KEY >= 32` chars and forbids `ZKML_FLASK_DEBUG=true`).
-- `ZKML_PRIVACY_BACKEND`: `fhe` | `zkp` | `mock_zk` | `plaintext`.
-- `ZKML_CLASSIFIER_PROFILE`: `potion_8m` | `distilroberta_hartmann` | `twitter_roberta` (requires `--extra transformers`).
-- `ZKML_MAX_ZKP_POSTS`: per-job EZKL proving cap (`1..10`, default `8`).
+```bash
+cp .env.example .env
+```
+
+<details>
+<summary>All <code>ZKML_*</code> Environment Variables, Types, Bounds, and Defaults (<code>src/zkml_emotion/config.py</code>)</summary>
+
+| Variable | Type / Choices | Default | Constraints / Notes |
+| :--- | :--- | :--- | :--- |
+| `ZKML_ENV` | `development` \| `testing` \| `production` | `development` | `production` requires `ZKML_SECRET_KEY >= 32` chars, forbids debug, forces `Secure` cookies. |
+| `ZKML_SECRET_KEY` | `str \| None` | `None` | Required (`>= 32` chars) in `production`; `FLASK_SECRET_KEY` fallback in non-prod. |
+| `ZKML_BASE_DIR` | `Path` | Repo root | Base path used to resolve `runtime_artifacts/`. |
+| `ZKML_RUNTIME_DIR` | `Path \| None` | `None` | Overrides `<base_dir>/runtime_artifacts`. |
+| `ZKML_PRIVACY_BACKEND` | `fhe` \| `zkp` \| `mock_zk` \| `plaintext` | `fhe` | Active privacy backend for CLI, web UI, and `/health`. |
+| `ZKML_CLASSIFIER_PROFILE` | `potion_8m` \| `distilroberta_hartmann` \| `twitter_roberta` | `potion_8m` | Transformer profiles require `--extra transformers`. |
+| `ZKML_POTION_MODEL_ID` | `str` | `minishlab/potion-base-8M` | Paired with `ZKML_POTION_REVISION` (`bf8b056651a2c21b8d2565580b8569da283cab23`). |
+| `ZKML_HARTMANN_MODEL_ID` | `str` | `j-hartmann/emotion-english-distilroberta-base` | Paired with `ZKML_HARTMANN_REVISION` (`0e1cd914e3d46199ed785853e12b57304e04178b`). |
+| `ZKML_TWITTER_MODEL_ID` | `str` | `cardiffnlp/twitter-roberta-base-emotion-multilabel-latest` | Paired with `ZKML_TWITTER_REVISION` (`30a56d88e47e493f08f93c786d49c526550b55b9`). |
+| `ZKML_MAX_QUESTION_LENGTH` | `int` | `500` | `10..2000` characters. |
+| `ZKML_DEFAULT_POST_LIMIT` | `int` | `20` | `1..50` posts. |
+| `ZKML_MAX_POST_LIMIT` | `int` | `50` | `1..100` posts. |
+| `ZKML_MAX_ZKP_POSTS` | `int` | `8` | `1..10` per-job EZKL sample proving cap. |
+| `ZKML_ZKP_TIMEOUT_SEC` | `float` | `60.0` | `5.0..600.0` seconds per EZKL job budget. |
+| `ZKML_MIN_SIMILARITY` | `float` | `0.12` | `-1.0..1.0` cosine similarity filter threshold. |
+| `ZKML_BLUESKY_PUBLIC_APPVIEW` | `str` | `https://public.api.bsky.app` | Unauthenticated Bluesky AppView base URL. |
+| `ZKML_BLUESKY_TIMEOUT_SEC` | `float` | `10.0` | `1.0..60.0` seconds per search request. |
+| `ZKML_FLASK_HOST` | `str` | `127.0.0.1` | Bind host (`0.0.0.0` in `Dockerfile`). |
+| `ZKML_FLASK_PORT` | `int` | `5000` | `1..65535`. |
+| `ZKML_FLASK_DEBUG` | `bool` | `false` | Forbidden (`ConfigurationError`) when `ZKML_ENV=production`. |
+| `ZKML_SESSION_COOKIE_SECURE` | `bool` | `false` | Auto-enabled when `ZKML_ENV=production`. |
+| `ZKML_RATE_LIMIT_ENABLED` | `bool` | `true` | Toggles `Flask-Limiter` enforcement. |
+| `ZKML_JOB_WORKERS` | `int` | `2` | `1..8` `JobRunner` worker threads. |
+| `ZKML_MAX_QUEUED_JOBS` | `int` | `16` | `1..128` pending jobs before returning `429`. |
+| `ZKML_JOB_TTL_SEC` | `int` | `900` | `30..86400` seconds before finished jobs expire. |
+| `ZKML_BLUESKY_APP_PASSWORD` | `str` | `""` | Read by `zkml-emotion analyze` (never accepted via `--password`). |
+
+</details>
 
 ---
 
-## Development & Verification Gates
+## Security Controls and Quality Gates
+
+Key defensive controls enforced across the codebase (see [`SECURITY.md`](SECURITY.md) for the full threat model and private advisory process):
+
+- **Cryptographic Key & Artifact Integrity**: `FHEPublicEvaluator` rejects private CKKS contexts (`eval_ctx.is_private()`); `ZKF1` binary framing replaces `pickle` across `src/` (`allow_pickle=False` in `head.py`); `fhe.prepared.json` and `ezkl.prepared.json` pin SHA-256 digests checked before every inference/proving run.
+- **Path Containment & Secret Hygiene**: [`io_safe.py`](src/zkml_emotion/io_safe.py) enforces `os.path.realpath` + `os.path.commonpath` single-segment containment and `0600` mode for `client_keyring_context.ts`; [`logging_config.py`](src/zkml_emotion/logging_config.py) attaches `SecretRedactingFilter`.
+- **Web Hardening**: `CSRFProtect`, `HttpOnly` / `SameSite=Lax` / `Secure` cookies, `MAX_CONTENT_LENGTH` (`140 MiB`), strict `Content-Security-Policy` (`frame-ancestors 'none'`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `.textContent`-only DOM updates in `app.js`.
+- **Supply-Chain Pinning**: Pinned 40-char Hugging Face commit SHAs, `trust_remote_code=False`, `numpy>=2.5.5` security floor, SHA-pinned GitHub Actions, and `--only-binary :all: --require-hashes` in `Dockerfile`.
+
+### Live Quality & Coverage Metrics
+
+Verified on `main` (commit `39f295f`, CI run `52116430482`) across all 8 required GitHub checks (`quality-and-tests`, `Codecov LCOV Coverage`, `codecov/patch`, `Dependency Security Review`, `CodeQL`, `SonarCloud Code Analysis`, `Codacy Static Code Analysis`, `CodeFactor`):
+
+| Gate / Tool | Scope | Verified Result on `main` |
+| :--- | :--- | :--- |
+| `pytest` + `pytest-cov` | `tests/unit/` + `tests/integration/` (`branch = true`, `80%` floor) | **`70 passed`**, **`91.41%`** total line+branch coverage (`1959` stmts / `136` missed, `392` branches / `58` missed) |
+| Codecov (`branch/main`) | LCOV aggregation (`codecov.yml`, `80%` patch target) | **`90%`** shown on live Codecov badge (Codecov's LCOV aggregation vs `91.41%` raw `pytest-cov` line+branch) |
+| `ruff` / `mypy` / `bandit` / `pip-audit` | `src/`, `tests/`, `scripts/`, `run_web_app.py` | `0` lint, type (`31` source files), SAST, or known dependency vulnerabilities |
+| `scripts/check-upstream-drift.sh` | `.python-version` (`3.14`), `Dockerfile`, `pyproject.toml`, `uv.lock` / `requirements.txt`, Actions SHA pins | Passing (`--offline` & `--online`) |
+| Static & Security CI | `CodeQL` (Python/JS/Actions), `SonarCloud`, `Codacy`, `CodeFactor`, `Dependency Security Review` | All passing (`Quality Gate: OK`) |
+
+Run the full local verification suite before pushing changes:
 
 ```bash
 uv sync --extra fhe --extra zkp --group dev
@@ -110,11 +408,16 @@ uv run bandit -q -r src
 uv run pip-audit
 uv run pytest -q --cov=src/zkml_emotion --cov-report=term-missing --cov-fail-under=80
 ./scripts/check-upstream-drift.sh --offline
+node --check src/zkml_emotion/web/static/js/app.js
 ```
 
-To regenerate the distilled `potion-base-8M` classification head from GoEmotions + Hartmann DistilRoBERTa:
+> [!NOTE]
+> `test_ezkl_backend_end_to_end_prove_verify_and_tamper_rejection` downloads `kzg.srs` and proves inside the `60s` per-job timeout; offline or slow networks may hit that timeout locally while GitHub CI (`ubuntu-latest`) runs the full 70-test suite.
 
-```bash
-uv pip install --torch-backend=cpu "torch>=2.5,<3.0" "transformers>=4.48,<6.0"
-uv run python scripts/distill_potion_head.py --samples-per-class 350 --epochs 450
-```
+---
+
+## License
+
+Released into the public domain under the [Unlicense](LICENSE).
+
+Preserved historical bootcamp snapshots remain tagged at `archive/fhe-bootcamp` and `archive/ezkl-mock-bootcamp`.
