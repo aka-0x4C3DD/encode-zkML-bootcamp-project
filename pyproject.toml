@@ -8,7 +8,8 @@ version = "1.0.0"
 description = "Privacy-preserving Bluesky emotion analysis with Model2Vec potion-base-8M, TenSEAL CKKS FHE, and EZKL Halo2 ZKP"
 readme = "README.md"
 requires-python = ">=3.12,<3.15"
-license = { file = "LICENSE" }
+license = "Unlicense"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 dependencies = [
     "atproto>=0.0.55,<1.0",
     "flask>=3.1,<4.0",
@@ -55,6 +56,34 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/zkml_emotion"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "pyproject.toml",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "SECURITY.md",
+    "requirements.txt",
+    "uv.lock",
+    ".python-version",
+    ".env.example",
+    "src/**",
+]
+exclude = [
+    "tests/**",
+    ".agents/**",
+    ".gitar/**",
+    ".github/**",
+    ".qlty/**",
+    "screenshots/**",
+    "runtime_artifacts/**",
+    "graphify-out/**",
+    "sbom/**",
+    "dist/**",
+    ".env*",
+    "!/.env.example",
+]
 
 [tool.ruff]
 line-length = 100

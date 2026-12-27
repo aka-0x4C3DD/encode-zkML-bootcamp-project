@@ -13,7 +13,13 @@ import pytest
 from packaging.version import Version
 
 from tests.conftest import make_synthetic_head_spec
-from zkml_emotion.config import Settings, _parse_numpy_version, verify_runtime_compatibility
+from zkml_emotion import config as config_mod
+from zkml_emotion.config import (
+    Settings,
+    _parse_numpy_version,
+    _resolve_default_base_dir,
+    verify_runtime_compatibility,
+)
 from zkml_emotion.domain.exceptions import ConfigurationError
 from zkml_emotion.domain.models import ClassificationHeadSpec
 from zkml_emotion.io_safe import (
@@ -187,3 +193,38 @@ def test_python_314_ssot_consistency() -> None:
 
     lock_data = tomllib.loads((repo_root / "uv.lock").read_text(encoding="utf-8"))
     assert lock_data["requires-python"] == ">=3.12, <3.15"
+
+
+def test_default_base_dir_checkout_vs_wheel_cwd_and_precedence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resolve repo root in checkouts, cwd in installed wheels, and honor overrides."""
+    monkeypatch.delenv("ZKML_BASE_DIR", raising=False)
+    monkeypatch.delenv("ZKML_RUNTIME_DIR", raising=False)
+
+    assert _resolve_default_base_dir() == config_mod._PACKAGE_REPO_ROOT
+    assert Settings().base_dir == config_mod._PACKAGE_REPO_ROOT
+
+    fake_site_pkg = tmp_path / "site_packages"
+    fake_site_pkg.mkdir()
+    work_dir = tmp_path / "app_cwd"
+    work_dir.mkdir()
+    monkeypatch.setattr(config_mod, "_PACKAGE_REPO_ROOT", fake_site_pkg)
+    monkeypatch.chdir(work_dir)
+
+    assert _resolve_default_base_dir() == work_dir.resolve()
+    wheel_settings = Settings()
+    assert wheel_settings.base_dir == work_dir.resolve()
+    assert wheel_settings.resolve_runtime_dir() == (work_dir / "runtime_artifacts").resolve()
+
+    explicit_base = tmp_path / "explicit_base"
+    assert Settings(base_dir=explicit_base).base_dir == explicit_base
+
+    env_base = tmp_path / "env_base"
+    monkeypatch.setenv("ZKML_BASE_DIR", str(env_base))
+    assert Settings().base_dir == env_base
+
+    env_rt = tmp_path / "env_runtime"
+    monkeypatch.setenv("ZKML_RUNTIME_DIR", str(env_rt))
+    assert Settings().resolve_runtime_dir() == env_rt.resolve()

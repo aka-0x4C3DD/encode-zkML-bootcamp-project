@@ -1,0 +1,33 @@
+services:
+  zkml-emotion:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: zkml-emotion:local
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
+    ports:
+      - "127.0.0.1:5000:5000"
+    volumes:
+      - zkml_artifacts:/app/runtime_artifacts
+    environment:
+      ZKML_ENV: production
+      ZKML_RUNTIME_DIR: /app/runtime_artifacts
+      HF_HOME: /app/runtime_artifacts/.cache/huggingface
+      XDG_CACHE_HOME: /app/runtime_artifacts/.cache
+      ZKML_PRIVACY_BACKEND: ${ZKML_PRIVACY_BACKEND:-fhe}
+      ZKML_SECRET_KEY: ${ZKML_SECRET_KEY:?Set ZKML_SECRET_KEY to at least 32 characters}
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  zkml_artifacts:

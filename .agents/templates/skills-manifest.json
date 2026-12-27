@@ -1,0 +1,35 @@
+{
+  "schema_version": "1.0",
+  "project": "zkml-emotion",
+  "recommended_skills": [
+    {
+      "name": "create-readme",
+      "purpose": "Maintain top showcase screenshot and GitHub-valid Mermaid flowchart + sequenceDiagram"
+    },
+    {
+      "name": "rust-or-python-security-audit",
+      "purpose": "Verify static analysis, secret scanning, and dependency hygiene"
+    },
+    {
+      "name": "differential-review",
+      "purpose": "Security-focused review on PR diffs, workflows, and container manifests"
+    },
+    {
+      "name": "code-reviewer",
+      "purpose": "Verify complexity limits (CCN <= 8, NLOC <= 50), test coverage >= 80%, and docstrings"
+    }
+  ],
+  "mandatory_local_gates": [
+    "ruff check src tests scripts run_web_app.py",
+    "mypy src",
+    "bandit -q -r src",
+    "pip-audit",
+    "pytest -q --cov=src/zkml_emotion --cov-fail-under=80",
+    "scripts/check-upstream-drift.sh --offline",
+    "scripts/verify_packaging.py",
+    "scripts/generate_sbom.py",
+    "shellcheck setup_and_run.sh scripts/*.sh",
+    "actionlint .github/workflows/*.yml",
+    "zizmor --offline --min-severity high .github/workflows/*.yml"
+  ]
+}

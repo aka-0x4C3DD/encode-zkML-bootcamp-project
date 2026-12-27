@@ -18,7 +18,14 @@ from zkml_emotion.domain.models import ClassifierProfile, PrivacyMode
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_BASE_DIR = Path(__file__).resolve().parents[2]
+_PACKAGE_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _resolve_default_base_dir() -> Path:
+    """Return repository root in source checkouts, or cwd for installed wheels."""
+    if (_PACKAGE_REPO_ROOT / "pyproject.toml").is_file():
+        return _PACKAGE_REPO_ROOT
+    return Path.cwd()
 
 
 class Settings(BaseSettings):
@@ -33,7 +40,7 @@ class Settings(BaseSettings):
 
     env: Literal["development", "testing", "production"] = "development"
     secret_key: str | None = None
-    base_dir: Path = Field(default=_DEFAULT_BASE_DIR)
+    base_dir: Path = Field(default_factory=_resolve_default_base_dir)
     runtime_dir: Path | None = None
 
     privacy_backend: PrivacyMode = "fhe"
