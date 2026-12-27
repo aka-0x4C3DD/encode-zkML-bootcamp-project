@@ -35,6 +35,7 @@ exclude_patterns = [
   "**/node_modules/**",
   "**/protos/**",
   "**/runtime_artifacts/**",
+  "**/sbom/**",
   "**/seed/**",
   "**/target/**",
   "**/testdata/**",
