@@ -9,8 +9,10 @@ services:
     volumes:
       - .:/workspace:rw
       - zkml_dev_venv:/workspace/.venv
+      - zkml_dev_artifacts:/tmp/runtime_artifacts
     environment:
       ZKML_ENV: development
+      ZKML_RUNTIME_DIR: /tmp/runtime_artifacts
       ZKML_PRIVACY_BACKEND: ${ZKML_PRIVACY_BACKEND:-fhe}
       HF_HOME: /tmp/.cache/huggingface
       XDG_CACHE_HOME: /tmp/.cache
@@ -22,3 +24,4 @@ services:
 
 volumes:
   zkml_dev_venv:
+  zkml_dev_artifacts:

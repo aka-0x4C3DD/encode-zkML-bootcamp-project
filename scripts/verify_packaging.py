@@ -185,7 +185,7 @@ def _create_isolated_venv(py_ver: str, tmp_root: Path, env: dict[str, str]) -> N
 
 
 def _install_wheel(tmp_root: Path, env: dict[str, str], offline: bool) -> None:
-    """Install built wheel from dist/ into venv using static uv pip arguments."""
+    """Install exact built wheel listed in wheel.txt into venv using static uv args."""
     if offline:
         proc = subprocess.run(  # nosec B603, B607
             [  # noqa: S607
@@ -195,9 +195,8 @@ def _install_wheel(tmp_root: Path, env: dict[str, str], offline: bool) -> None:
                 "--python",
                 "venv/bin/python",
                 "--offline",
-                "--find-links",
-                "dist",
-                "zkml-emotion",
+                "-r",
+                "wheel.txt",
             ],
             cwd=tmp_root,
             env=env,
@@ -207,16 +206,7 @@ def _install_wheel(tmp_root: Path, env: dict[str, str], offline: bool) -> None:
         )
     else:
         proc = subprocess.run(  # nosec B603, B607
-            [  # noqa: S607
-                "uv",
-                "pip",
-                "install",
-                "--python",
-                "venv/bin/python",
-                "--find-links",
-                "dist",
-                "zkml-emotion",
-            ],
+            ["uv", "pip", "install", "--python", "venv/bin/python", "-r", "wheel.txt"],  # noqa: S607
             cwd=tmp_root,
             env=env,
             capture_output=True,
@@ -340,7 +330,7 @@ def _verify_offline_health_smoke(workdir: Path, env: dict[str, str]) -> None:
 
 
 def _verify_reinstall_upgrade(workdir: Path, env: dict[str, str], offline: bool) -> None:
-    """Verify wheel reinstall upgrade inside the isolated venv."""
+    """Verify exact built wheel reinstall upgrade inside the isolated venv."""
     if offline:
         reinstall = subprocess.run(  # nosec B603, B607
             [  # noqa: S607
@@ -352,9 +342,8 @@ def _verify_reinstall_upgrade(workdir: Path, env: dict[str, str], offline: bool)
                 "--reinstall-package",
                 "zkml-emotion",
                 "--offline",
-                "--find-links",
-                "../dist",
-                "zkml-emotion",
+                "-r",
+                "../wheel.txt",
             ],
             cwd=workdir,
             env=env,
@@ -372,9 +361,8 @@ def _verify_reinstall_upgrade(workdir: Path, env: dict[str, str], offline: bool)
                 "../venv/bin/python",
                 "--reinstall-package",
                 "zkml-emotion",
-                "--find-links",
-                "../dist",
-                "zkml-emotion",
+                "-r",
+                "../wheel.txt",
             ],
             cwd=workdir,
             env=env,
@@ -448,6 +436,7 @@ def verify_packaging(repo_root: Path, offline: bool) -> None:
         sdist_path = next(dist_dir.glob("*.tar.gz"))
         inspect_wheel_archive(wheel_path)
         inspect_sdist_archive(sdist_path)
+        (tmp_root / "wheel.txt").write_text(f"{wheel_path.resolve()}\n", encoding="utf-8")
 
         py_ver_file = repo_root / ".python-version"
         py_ver = (

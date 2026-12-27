@@ -400,9 +400,11 @@ def test_install_sh_refuses_unmanaged_existing_venv(tmp_path: Path) -> None:
         cwd=tmp_path,
         capture_output=True,
         text=True,
+        timeout=30,
         check=False,
     )
     assert wheel_proc.returncode != 0
+    assert "Refusing to overwrite unmanaged existing" in wheel_proc.stderr
     assert not (unmanaged / ".zkml-emotion-managed").exists()
 
     runtime_proc = subprocess.run(  # nosec B603, B607
@@ -417,7 +419,30 @@ def test_install_sh_refuses_unmanaged_existing_venv(tmp_path: Path) -> None:
         cwd=tmp_path,
         capture_output=True,
         text=True,
+        timeout=30,
         check=False,
     )
     assert runtime_proc.returncode != 0
+    assert "Refusing to overwrite unmanaged existing" in runtime_proc.stderr
     assert not (unmanaged / ".zkml-emotion-managed").exists()
+
+
+def test_install_sh_refuses_nonempty_unmanaged_directory(tmp_path: Path) -> None:
+    """Refuse overwriting a non-empty directory lacking pyvenv.cfg and managed marker."""
+    _stage_install_fixture(tmp_path)
+    nonempty = tmp_path / "nonempty_dir"
+    nonempty.mkdir()
+    (nonempty / "keep.txt").write_text("important", encoding="utf-8")
+
+    proc = subprocess.run(  # nosec B603, B607
+        ["bash", "scripts/install.sh", "--mode", "wheel", "--prefix", "./nonempty_dir"],  # noqa: S607
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "Refusing to overwrite unmanaged existing" in proc.stderr
+    assert not (nonempty / ".zkml-emotion-managed").exists()
+    assert (nonempty / "keep.txt").read_text(encoding="utf-8") == "important"
