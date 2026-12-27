@@ -25,6 +25,16 @@ if ! grep -Fq "FROM python:${PY_VERSION}-slim" Dockerfile; then
   exit 1
 fi
 
+if ! grep -Fq "FROM python:${PY_VERSION}-slim@sha256:" Dockerfile; then
+  echo "ERROR: Dockerfile must pin python:${PY_VERSION}-slim by immutable sha256 digest." >&2
+  exit 1
+fi
+
+if [[ ! -f ".devcontainer/Dockerfile.dev" ]] || ! grep -Fq "FROM python:${PY_VERSION}-slim@sha256:" .devcontainer/Dockerfile.dev; then
+  echo "ERROR: .devcontainer/Dockerfile.dev base image must pin python:${PY_VERSION}-slim by sha256 digest." >&2
+  exit 1
+fi
+
 PY_NODOT="${PY_VERSION//./}"
 if ! grep -Fq "target-version = \"py${PY_NODOT}\"" pyproject.toml; then
   echo "ERROR: pyproject.toml ruff target-version does not match py${PY_NODOT}." >&2

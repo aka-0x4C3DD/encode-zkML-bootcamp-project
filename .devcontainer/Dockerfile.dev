@@ -1,0 +1,27 @@
+FROM python:3.14-slim@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0
+
+COPY --from=ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f /uv /uvx /usr/local/bin/
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    UV_LINK_MODE=copy \
+    TMPDIR=/tmp \
+    HF_HOME=/tmp/.cache/huggingface \
+    XDG_CACHE_HOME=/tmp/.cache
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git ca-certificates shellcheck \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 devgroup \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /bin/bash devuser \
+    && mkdir -p /workspace/.venv /tmp/.cache/huggingface /tmp/runtime_artifacts \
+    && chown -R devuser:devgroup /workspace /tmp/.cache /tmp/runtime_artifacts
+
+WORKDIR /workspace
+
+USER 10001:10001
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["python3", "--version"]
+
+CMD ["sleep", "infinity"]

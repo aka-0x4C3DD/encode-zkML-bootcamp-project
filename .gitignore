@@ -187,3 +187,9 @@ tee.exe
 # Local analysis & coverage artifacts
 graphify-out/
 lcov.info
+
+# Packaging & SBOM build outputs
+dist/
+sbom/
+SHA256SUMS
+.packaging-tmp/

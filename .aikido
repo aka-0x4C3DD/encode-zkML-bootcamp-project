@@ -8,6 +8,8 @@ exclude:
     - .qlty/
     - .sonar-config.json
     - src/zkml_emotion/ml/assets/
+    - dist/
+    - sbom/
 
 autofix:
   fix_context:

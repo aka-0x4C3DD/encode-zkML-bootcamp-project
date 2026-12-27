@@ -1,0 +1,31 @@
+{
+  "name": "zkml-emotion-dev",
+  "build": {
+    "dockerfile": "Dockerfile.dev",
+    "context": ".."
+  },
+  "remoteUser": "devuser",
+  "workspaceFolder": "/workspace",
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind,consistency=cached",
+  "containerEnv": {
+    "UV_LINK_MODE": "copy",
+    "HF_HOME": "/tmp/.cache/huggingface",
+    "XDG_CACHE_HOME": "/tmp/.cache",
+    "ZKML_ENV": "development"
+  },
+  "forwardPorts": [5000],
+  "postCreateCommand": "uv sync --frozen --extra fhe --extra zkp --group dev",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-python.python",
+        "charliermarsh.ruff",
+        "ms-python.mypy-type-checker"
+      ],
+      "settings": {
+        "python.defaultInterpreterPath": "/workspace/.venv/bin/python",
+        "python.testing.pytestEnabled": true
+      }
+    }
+  }
+}
