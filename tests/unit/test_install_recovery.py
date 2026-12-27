@@ -194,20 +194,41 @@ def _run_wheel_install(
     tmp_path: Path, env: dict[str, str], *, update: bool = False
 ) -> subprocess.CompletedProcess[str]:
     """Run wheel-mode install.sh against ./a.whl and ./w inside tmp_path."""
-    cmd = [
-        "bash",  # noqa: S607
-        "scripts/install.sh",
-        "--mode",
-        "wheel",
-        "--wheel",
-        "./a.whl",
-        "--prefix",
-        "./w",
-    ]
     if update:
-        cmd.append("--update")
-    return subprocess.run(  # nosec B603, B607  # noqa: S603
-        cmd, cwd=tmp_path, env=env, capture_output=True, text=True, check=False
+        return subprocess.run(  # nosec B603, B607
+            [  # noqa: S607
+                "bash",
+                "scripts/install.sh",
+                "--mode",
+                "wheel",
+                "--wheel",
+                "./a.whl",
+                "--update",
+                "--prefix",
+                "./w",
+            ],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    return subprocess.run(  # nosec B603, B607
+        [  # noqa: S607
+            "bash",
+            "scripts/install.sh",
+            "--mode",
+            "wheel",
+            "--wheel",
+            "./a.whl",
+            "--prefix",
+            "./w",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
     )
 
 

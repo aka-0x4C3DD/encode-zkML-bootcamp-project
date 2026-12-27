@@ -287,7 +287,7 @@ build_uv_extra_args() {
 assert_not_unmanaged_venv() {
   local target_prefix="$1"
   if [[ ( -e "${target_prefix}" || -L "${target_prefix}" ) && ! -f "${target_prefix}/.zkml-emotion-managed" ]]; then
-    if [[ -f "${target_prefix}/pyvenv.cfg" || ! -d "${target_prefix}" || ! -r "${target_prefix}" || -n "$(ls -A "${target_prefix}" 2>/dev/null)" ]]; then
+    if [[ -L "${target_prefix}" || -f "${target_prefix}/pyvenv.cfg" || ! -d "${target_prefix}" || ! -r "${target_prefix}" || -n "$(ls -A "${target_prefix}" 2>/dev/null)" ]]; then
       if [[ "$DRY_RUN" -eq 1 ]]; then
         log "[dry-run] ${target_prefix} exists without .zkml-emotion-managed; real install would refuse."
         return 0
