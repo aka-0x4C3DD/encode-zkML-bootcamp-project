@@ -9,6 +9,7 @@ import subprocess  # nosec B404 - invokes static uv/bash test commands with shel
 import tarfile
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -365,9 +366,9 @@ def test_verify_packaging_python_version_parsing_and_rejection(
     """Normalize patch .python-version to major.minor and reject unsupported cycles."""
     seen_cmds: list[list[str]] = []
 
-    def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+    def _fake_run(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
         seen_cmds.append(cmd)
-        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+        return SimpleNamespace(args=cmd, returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(verify_packaging.subprocess, "run", _fake_run)
     verify_packaging._create_isolated_venv("3.13.1\n", tmp_path, {})
@@ -378,3 +379,45 @@ def test_verify_packaging_python_version_parsing_and_rejection(
     ]
     with pytest.raises(ValueError, match="Unsupported .python-version"):
         verify_packaging._create_isolated_venv("3.11", tmp_path, {})
+
+    def _raise_value_error(_root: Path, *, offline: bool) -> None:
+        del offline
+        raise ValueError("Unsupported .python-version '3.11'; expected 3.12, 3.13, or 3.14.")
+
+    monkeypatch.setattr(verify_packaging, "verify_packaging", _raise_value_error)
+    assert verify_packaging.main(["--offline"]) == 2
+
+
+def test_install_sh_refuses_unmanaged_existing_venv(tmp_path: Path) -> None:
+    """Refuse overwriting a pre-existing virtualenv missing .zkml-emotion-managed."""
+    _stage_install_fixture(tmp_path)
+    unmanaged = tmp_path / "unmanaged_venv"
+    unmanaged.mkdir()
+    (unmanaged / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+
+    wheel_proc = subprocess.run(  # nosec B603, B607
+        ["bash", "scripts/install.sh", "--mode", "wheel", "--prefix", "./unmanaged_venv"],  # noqa: S607
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert wheel_proc.returncode != 0
+    assert not (unmanaged / ".zkml-emotion-managed").exists()
+
+    runtime_proc = subprocess.run(  # nosec B603, B607
+        [  # noqa: S607
+            "bash",
+            "scripts/install.sh",
+            "--mode",
+            "runtime",
+            "--prefix",
+            "./unmanaged_venv",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert runtime_proc.returncode != 0
+    assert not (unmanaged / ".zkml-emotion-managed").exists()

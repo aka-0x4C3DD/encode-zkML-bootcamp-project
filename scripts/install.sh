@@ -248,10 +248,22 @@ build_uv_extra_args() {
   done
 }
 
+assert_not_unmanaged_venv() {
+  local target_prefix="$1"
+  if [[ -f "${target_prefix}/pyvenv.cfg" && ! -f "${target_prefix}/.zkml-emotion-managed" ]]; then
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      log "[dry-run] ${target_prefix} exists without .zkml-emotion-managed; real install would refuse."
+      return 0
+    fi
+    die "Refusing to overwrite unmanaged existing virtualenv at ${target_prefix} (missing .zkml-emotion-managed)."
+  fi
+}
+
 install_project_mode() {
   require_uv
   assert_safe_target "$PREFIX" "--prefix"
   PREFIX="$(canonical_path "$PREFIX")"
+  assert_not_unmanaged_venv "$PREFIX"
   build_uv_extra_args
 
   local sync_args=(sync --frozen)
@@ -326,6 +338,7 @@ resolve_wheel_target() {
 install_wheel_mode() {
   assert_safe_target "$PREFIX" "--prefix"
   PREFIX="$(canonical_path "$PREFIX")"
+  assert_not_unmanaged_venv "$PREFIX"
   local staging_dir
   staging_dir="$(mktemp -d)"
   CLEANUP_DIRS+=("$staging_dir")

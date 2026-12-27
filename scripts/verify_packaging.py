@@ -7,6 +7,7 @@ import argparse
 import os
 import shutil
 import subprocess  # nosec B404 - invokes static uv and venv executables with shell=False
+import sys
 import tarfile
 import tempfile
 import zipfile
@@ -480,7 +481,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--offline", action="store_true", help="Avoid network calls when possible.")
     args = parser.parse_args(argv)
     repo_root = Path(__file__).resolve().parents[1]
-    verify_packaging(repo_root, offline=args.offline)
+    try:
+        verify_packaging(repo_root, offline=args.offline)
+    except ValueError as exc:
+        print(f"[verify_packaging] ERROR: {exc}", file=sys.stderr)
+        return 2
     print("[verify_packaging] All wheel, sdist, clean-venv, smoke, and uninstall checks passed.")
     return 0
 
