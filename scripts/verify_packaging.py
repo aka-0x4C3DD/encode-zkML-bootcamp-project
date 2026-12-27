@@ -150,7 +150,17 @@ def _stage_minimal_build_context(repo_root: Path, src_build: Path) -> None:
 
 def _create_isolated_venv(py_ver: str, tmp_root: Path, env: dict[str, str]) -> None:
     """Create clean virtual environment for the configured Python cycle."""
-    if py_ver == "3.13":
+    major_minor = ".".join(py_ver.strip().split(".")[:2])
+    if major_minor == "3.14":
+        proc = subprocess.run(  # nosec B603, B607
+            ["uv", "venv", "--python", "3.14", "venv"],  # noqa: S607
+            cwd=tmp_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    elif major_minor == "3.13":
         proc = subprocess.run(  # nosec B603, B607
             ["uv", "venv", "--python", "3.13", "venv"],  # noqa: S607
             cwd=tmp_root,
@@ -159,7 +169,7 @@ def _create_isolated_venv(py_ver: str, tmp_root: Path, env: dict[str, str]) -> N
             text=True,
             check=False,
         )
-    elif py_ver == "3.12":
+    elif major_minor == "3.12":
         proc = subprocess.run(  # nosec B603, B607
             ["uv", "venv", "--python", "3.12", "venv"],  # noqa: S607
             cwd=tmp_root,
@@ -169,14 +179,7 @@ def _create_isolated_venv(py_ver: str, tmp_root: Path, env: dict[str, str]) -> N
             check=False,
         )
     else:
-        proc = subprocess.run(  # nosec B603, B607
-            ["uv", "venv", "--python", "3.14", "venv"],  # noqa: S607
-            cwd=tmp_root,
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        raise ValueError(f"Unsupported .python-version {py_ver!r}; expected 3.12, 3.13, or 3.14.")
     _check_proc(proc)
 
 

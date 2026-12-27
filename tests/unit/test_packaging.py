@@ -82,6 +82,7 @@ def test_generate_sbom_deterministic_and_path_guard(
 
     with pytest.raises(ValueError, match="Unsafe directory"):
         generate_sbom._resolve_safe_dir(Path("/etc/zkml-unsafe"), REPO_ROOT)
+    assert generate_sbom.main(["--out-dir", "/etc/zkml-unsafe", "--verify-only"]) == 2
 
     out1 = tmp_path / "sbom1"
     out2 = tmp_path / "sbom2"
@@ -355,3 +356,25 @@ def test_verify_packaging_offline_smoke_without_hf_cache(
     empty_hf.mkdir()
     monkeypatch.setenv("HF_HOME", str(empty_hf))
     verify_packaging.verify_packaging(REPO_ROOT, offline=True)
+
+
+def test_verify_packaging_python_version_parsing_and_rejection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Normalize patch .python-version to major.minor and reject unsupported cycles."""
+    seen_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(cmd)
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(verify_packaging.subprocess, "run", _fake_run)
+    verify_packaging._create_isolated_venv("3.13.1\n", tmp_path, {})
+    verify_packaging._create_isolated_venv("3.12.9", tmp_path, {})
+    assert seen_cmds == [
+        ["uv", "venv", "--python", "3.13", "venv"],
+        ["uv", "venv", "--python", "3.12", "venv"],
+    ]
+    with pytest.raises(ValueError, match="Unsupported .python-version"):
+        verify_packaging._create_isolated_venv("3.11", tmp_path, {})

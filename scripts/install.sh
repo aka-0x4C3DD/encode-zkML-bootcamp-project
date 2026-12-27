@@ -15,10 +15,14 @@ UNINSTALL=0
 PURGE_ARTIFACTS=0
 DRY_RUN=0
 CLEANUP_DIRS=()
+EXTRA_ARGS=()
 
 cleanup_staging_dirs() {
   local dir
-  for dir in "${CLEANUP_DIRS[@]:-}"; do
+  if [[ "${#CLEANUP_DIRS[@]}" -eq 0 ]]; then
+    return 0
+  fi
+  for dir in "${CLEANUP_DIRS[@]}"; do
     if [[ -n "$dir" && -d "$dir" ]]; then
       rm -rf "$dir"
     fi
@@ -229,19 +233,18 @@ write_managed_marker() {
 }
 
 build_uv_extra_args() {
-  local -n _out_ref="$1"
-  _out_ref=()
+  EXTRA_ARGS=()
   if [[ "$EXTRAS" == "none" ]]; then
     return 0
   fi
   if [[ "$EXTRAS" == "all" ]]; then
-    _out_ref+=(--all-extras)
+    EXTRA_ARGS=(--all-extras)
     return 0
   fi
   IFS=',' read -r -a items <<< "$EXTRAS"
   local item
   for item in "${items[@]}"; do
-    _out_ref+=(--extra "$item")
+    EXTRA_ARGS+=(--extra "$item")
   done
 }
 
@@ -249,8 +252,7 @@ install_project_mode() {
   require_uv
   assert_safe_target "$PREFIX" "--prefix"
   PREFIX="$(canonical_path "$PREFIX")"
-  local extra_args=()
-  build_uv_extra_args extra_args
+  build_uv_extra_args
 
   local sync_args=(sync --frozen)
   if [[ "$UPDATE" -eq 1 ]]; then
@@ -261,7 +263,9 @@ install_project_mode() {
   else
     sync_args+=(--group dev)
   fi
-  sync_args+=("${extra_args[@]}")
+  if [[ "${#EXTRA_ARGS[@]}" -gt 0 ]]; then
+    sync_args+=("${EXTRA_ARGS[@]}")
+  fi
 
   log "Installing mode=${MODE} extras=${EXTRAS} into ${PREFIX}"
   if [[ "$DRY_RUN" -eq 1 ]]; then

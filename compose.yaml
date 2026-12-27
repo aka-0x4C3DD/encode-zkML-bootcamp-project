@@ -31,3 +31,4 @@ services:
 
 volumes:
   zkml_artifacts:
+    name: zkml_artifacts

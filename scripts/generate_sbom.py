@@ -330,10 +330,14 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for SBOM generation and SHA-256 verification."""
     args = _parse_args(argv)
     repo_root = Path(__file__).resolve().parents[1]
-    safe_out_dir = _resolve_safe_dir(args.out_dir, repo_root)
-    safe_dist_dir = _resolve_safe_dir(args.dist_dir, repo_root)
-    checksums_path = safe_out_dir / "SHA256SUMS"
+    try:
+        safe_out_dir = _resolve_safe_dir(args.out_dir, repo_root)
+        safe_dist_dir = None if args.verify_only else _resolve_safe_dir(args.dist_dir, repo_root)
+    except ValueError as exc:
+        print(f"[sbom] {exc}", file=sys.stderr)
+        return 2
 
+    checksums_path = safe_out_dir / "SHA256SUMS"
     if args.verify_only:
         rc = _verify_sha256sums(checksums_path)
         if rc == 0:
