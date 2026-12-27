@@ -36,3 +36,11 @@
     display: none;
     margin-top: 24px;
 }
+
+.job-progress {
+    height: 20px;
+}
+
+.job-progress-bar {
+    width: 10%;
+}

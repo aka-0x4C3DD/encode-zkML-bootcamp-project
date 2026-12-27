@@ -4,17 +4,29 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
+import re
 import struct
+import sys
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pytest
 from pydantic import ValidationError as PydanticValidationError
 
-from zkml_emotion.domain.exceptions import ModelLoadError, PrivacyBackendError, ValidationError
+from zkml_emotion.config import Settings
+from zkml_emotion.domain.exceptions import (
+    ConfigurationError,
+    ModelLoadError,
+    PrivacyBackendError,
+    ValidationError,
+)
 from zkml_emotion.domain.models import EMOTION_LABELS, ClassificationHeadSpec, PostRecord
+from zkml_emotion.ingestion.reranker import SemanticPostReranker
+from zkml_emotion.logging_config import SecretRedactingFilter, configure_logging
 from zkml_emotion.ml.classifier import aggregate_predictions
 from zkml_emotion.ml.head import (
     compute_file_sha256,
@@ -24,6 +36,7 @@ from zkml_emotion.ml.head import (
     softmax,
 )
 from zkml_emotion.privacy import framing
+from zkml_emotion.privacy.factory import create_privacy_backend
 from zkml_emotion.privacy.framing import pack_frames, unpack_frames
 from zkml_emotion.web.schemas import (
     AnalyzeRequest,
@@ -265,3 +278,138 @@ def test_aggregate_predictions_empty_posts_and_shape_mismatch() -> None:
     posts = [PostRecord(text="Private emotion check", uri="at://empty-check/1")]
     with pytest.raises(ModelLoadError, match="does not match"):
         aggregate_predictions(posts, np.zeros((2, 7), dtype=np.float32))
+
+
+class _FixedEmbedder:
+    """Deterministic fake embedder returning preconfigured vector rows."""
+
+    def __init__(self, vectors: dict[str, list[float]] | np.ndarray) -> None:
+        """Store either a per-text vector mapping or a fixed raw ndarray."""
+        self._vectors = vectors
+
+    def encode(self, texts: Sequence[str]) -> np.ndarray:
+        """Return configured embeddings matching the requested texts."""
+        if isinstance(self._vectors, np.ndarray):
+            return self._vectors
+        return np.asarray([self._vectors[text] for text in texts], dtype=np.float32)
+
+
+def test_index_template_uses_external_css_without_inline_styles() -> None:
+    """Verify index.html avoids inline style attributes and <style> tags."""
+    web_dir = Path(__file__).resolve().parents[2] / "src" / "zkml_emotion" / "web"
+    html = (web_dir / "templates" / "index.html").read_text(encoding="utf-8")
+    css = (web_dir / "static" / "css" / "styles.css").read_text(encoding="utf-8")
+
+    assert re.search(r"\bstyle\s*=", html, re.IGNORECASE) is None
+    assert re.search(r"<style\b", html, re.IGNORECASE) is None
+    assert 'class="progress job-progress mb-2"' in html
+    assert "job-progress-bar" in html
+    assert ".job-progress" in css
+    assert ".job-progress-bar" in css
+
+
+def test_create_privacy_backend_missing_extras_and_invalid_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    test_settings: Settings,
+) -> None:
+    """Ensure missing optional extras and unknown privacy modes raise ConfigurationError."""
+    monkeypatch.setitem(sys.modules, "zkml_emotion.privacy.fhe_tenseal", None)
+    with pytest.raises(ConfigurationError, match=r"\[fhe\]"):
+        create_privacy_backend(test_settings, mode_override="fhe")
+
+    monkeypatch.setitem(sys.modules, "zkml_emotion.privacy.zk_ezkl", None)
+    with pytest.raises(ConfigurationError, match=r"\[zkp\]"):
+        create_privacy_backend(test_settings, mode_override="zkp")
+
+    with pytest.raises(ConfigurationError, match="Unsupported privacy backend mode"):
+        create_privacy_backend(test_settings, mode_override=cast(Any, "invalid"))
+
+
+def test_semantic_reranker_empty_invalid_shapes_and_fallback() -> None:
+    """Exercise empty inputs, invalid embedder shapes, threshold filtering, and min_keep."""
+    reranker = SemanticPostReranker(min_similarity=0.8, min_keep=2)
+    sample_posts = [
+        PostRecord(text="match1", uri="at://1"),
+        PostRecord(text="match2", uri="at://2"),
+        PostRecord(text="off", uri="at://3"),
+    ]
+    embedder = _FixedEmbedder(
+        {
+            "query": [1.0, 0.0],
+            "match1": [1.0, 0.0],
+            "match2": [0.95, 0.05],
+            "off": [0.0, 1.0],
+        }
+    )
+
+    assert reranker.rerank("query", [], embedder, limit=3) == []
+    assert reranker.rerank("query", sample_posts, embedder, limit=0) == []
+
+    for bad_vectors in (
+        np.zeros((4,), dtype=np.float32),
+        np.zeros((1, 2), dtype=np.float32),
+    ):
+        with pytest.raises(ValueError, match="unexpected vector shape"):
+            reranker.rerank("query", [sample_posts[0]], _FixedEmbedder(bad_vectors), limit=1)
+
+    filtered_only = reranker.rerank("query", sample_posts, embedder, limit=1)
+    assert [post.uri for post in filtered_only] == ["at://1"]
+
+    fallback = reranker.rerank("query", [sample_posts[0], sample_posts[2]], embedder, limit=2)
+    assert [post.uri for post in fallback] == ["at://1", "at://3"]
+
+
+def test_secret_redacting_filter_and_configure_logging_idempotency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify SecretRedactingFilter scrubbing and idempotent configure_logging initialization."""
+    redactor = SecretRedactingFilter()
+    secret_record = logging.LogRecord(
+        name="zkml.test",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg="Authorization: Bearer %s",
+        args=("sample-bearer-val",),
+        exc_info=None,
+    )
+    assert redactor.filter(secret_record) is True
+    assert secret_record.getMessage() == "Authorization: Bearer [REDACTED]"
+    assert secret_record.args == ()
+
+    clean_record = logging.LogRecord(
+        name="zkml.test",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg="Healthy offline analysis batch",
+        args=(),
+        exc_info=None,
+    )
+    assert redactor.filter(clean_record) is True
+    assert clean_record.getMessage() == "Healthy offline analysis batch"
+
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "handlers", [])
+    try:
+        configure_logging("INFO")
+        assert len(root.handlers) >= 1
+        filter_count = sum(
+            isinstance(flt, SecretRedactingFilter)
+            for handler in root.handlers
+            for flt in handler.filters
+        )
+        assert filter_count == len(root.handlers)
+
+        configure_logging("DEBUG")
+        assert root.level == logging.DEBUG
+        second_count = sum(
+            isinstance(flt, SecretRedactingFilter)
+            for handler in root.handlers
+            for flt in handler.filters
+        )
+        assert second_count == len(root.handlers)
+    finally:
+        for handler in list(root.handlers):
+            handler.close()
+        root.handlers.clear()
