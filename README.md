@@ -13,7 +13,7 @@
 [![License: Unlicense](https://img.shields.io/badge/License-Unlicense-blue.svg)](LICENSE)
 [![Security Policy](https://img.shields.io/badge/Security-Policy-2ea44f)](SECURITY.md)
 
-[Architecture](#architecture) · [Privacy Model](#privacy-and-verification-model) · [Quick Start](#quick-start) · [CLI & HTTP API](#cli-and-http-api) · [Configuration](#configuration) · [Security & Quality](#security-controls-and-quality-gates) · [License](#license)
+[Architecture](#architecture) · [Privacy Model](#privacy-and-verification-model) · [Quick Start](#quick-start) · [CLI & HTTP API](#cli-and-http-api) · [Configuration](#configuration) · [Security & Quality](#security-controls-and-quality-gates) · [Packaging](#packaging--distribution) · [License](#license)
 
 </div>
 
@@ -25,6 +25,8 @@
 > - **Single-node vs. Split-Client FHE (`fhe`)**: In single-node CLI/web mode, the server fetches **public** Bluesky posts and separates `FHEClientKeyring` (secret key, `0600`) from `FHEPublicEvaluator` (public context only, zero `.decrypt()` calls). In **Split-Client FHE** (`GET /api/v1/fhe/public-info`, `POST /api/v1/fhe/classify`), raw features and secret keys never leave the caller.
 > - **Verifiable Head Scope (`zkp`)**: `EZKLBackend` proves and verifies **only** the compact `[1, D] -> [1, 7]` classification head (`proof_scope: "classification_head_only"`), capped at `ZKML_MAX_ZKP_POSTS` (`8` default, `1..10`) per job. Bluesky retrieval, semantic reranking, and feature extraction run outside the Halo2 circuit.
 > - **Honest Non-Verifying Modes (`plaintext`, `mock_zk`)**: Both explicitly report `verified: false` (and `is_mock: true` for `mock_zk`) across CLI output, SVG charts, and API JSON responses.
+
+![zkml-emotion Live Web UI — Verified TenSEAL CKKS FHE Analysis](screenshots/ui-live-analysis.png)
 
 ---
 
@@ -266,30 +268,35 @@ uv run gunicorn --workers 1 --threads 4 --bind 127.0.0.1:5000 "zkml_emotion.web:
 
 On Windows, run `setup_and_run.bat` (installs `[fhe,zkp]` and launches `run_web_app.py`). Note that both setup scripts install `fhe` and `zkp` unconditionally from locked manifests.
 
-### Option C: Docker (`python:3.14-slim`)
+### Option C: Container & Compose (`podman` / `docker`)
 
-`Dockerfile` installs `requirements.txt` with `PYTHONPATH=/app/src` (without `pip install .`, so inside the container invoke `python -m zkml_emotion.cli` rather than `zkml-emotion`) and runs as non-root `appuser` (`uid=10001`, `gid=10001`).
+`Dockerfile` uses a multi-stage build pinned by multi-arch digest (`python:3.14-slim@sha256:...` + `ghcr.io/astral-sh/uv`), installing hash-verified `requirements.txt` wheels (`--only-binary :all: --require-hashes`) and the `zkml-emotion` wheel (`--no-deps`) into `/opt/venv`. Inside the container, both `zkml-emotion` and `python -m zkml_emotion.cli` are available on `PATH`, running as non-root `appuser` (`10001:10001`) with `ZKML_RUNTIME_DIR=/app/runtime_artifacts` and `HF_HOME=/app/runtime_artifacts/.cache/huggingface`.
 
 ```bash
-docker build -t zkml-emotion .
+# Build with podman (or docker)
+podman build -t zkml-emotion:local .
 
 # 1. Prepare artifacts inside a named volume as UID 10001 (appuser)
-docker run --rm -v zkml_artifacts:/app/runtime_artifacts zkml-emotion \
-  sh -c "python -m zkml_emotion.cli export-model && python -m zkml_emotion.cli prepare-backend"
+podman run --rm -v zkml_artifacts:/app/runtime_artifacts zkml-emotion:local \
+  sh -c "zkml-emotion export-model && zkml-emotion prepare-backend"
 
-# 2. Run the server (ZKML_ENV=production requires ZKML_SECRET_KEY >= 32 chars and TLS termination)
-docker run --rm -p 5000:5000 \
+# 2. Run Gunicorn (ZKML_ENV=production requires ZKML_SECRET_KEY >= 32 chars and TLS termination)
+podman run --rm -p 127.0.0.1:5000:5000 \
   -e ZKML_SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')" \
   -v zkml_artifacts:/app/runtime_artifacts \
-  zkml-emotion
+  zkml-emotion:local
+
+# Or run the hardened read-only Compose stack (podman compose / docker compose)
+ZKML_SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')" \
+  podman compose up --build
 ```
 
 > [!WARNING]
-> **Production & Docker Operational Constraints**
+> **Production & Container Operational Constraints**
 >
-> - **Single-worker Gunicorn**: `Dockerfile` and `setup_and_run.sh` run `--workers 1 --threads 4` because `JobRunner` and `Flask-Limiter` (`memory://`) store state in-process; multiple workers break async job polling.
+> - **Single-worker Gunicorn**: `Dockerfile`, `compose.yaml`, and `setup_and_run.sh` run `--workers 1 --threads 4` because `JobRunner` and `Flask-Limiter` (`memory://`) store state in-process; multiple workers break async job polling.
 > - **Readiness, Ownership & `/health`**: Prepare artifacts inside the container's named volume (`zkml_artifacts:/app/runtime_artifacts`) before routing traffic so `GET /health` returns `200 {"status": "ready"}` instead of `503`. Because `TenSEALFHEBackend.prepare()` writes `runtime_artifacts/fhe/client_keyring_context.ts` with mode `0600` (`io_safe.py`) and `is_prepared()` reads it for SHA-256 verification, if you instead bind-mount host-prepared artifacts (`-v "$(pwd)/runtime_artifacts:/app/runtime_artifacts"`), assign ownership to UID `10001` (`chown -R 10001:10001 runtime_artifacts`) while preserving mode `0600` on `runtime_artifacts/fhe/client_keyring_context.ts`.
-> - **Cookies & TLS**: `Dockerfile` sets `ZKML_ENV=production`, which enforces `SESSION_COOKIE_SECURE=True` (cannot be disabled via `ZKML_SESSION_COOKIE_SECURE=false` while `ZKML_ENV=production`). Terminate HTTPS/TLS in front of the container, or pass `-e ZKML_ENV=development` for local non-TLS HTTP testing.
+> - **Cookies & TLS**: `Dockerfile` and `compose.yaml` set `ZKML_ENV=production`, which enforces `SESSION_COOKIE_SECURE=True` (cannot be disabled via `ZKML_SESSION_COOKIE_SECURE=false` while `ZKML_ENV=production`). Terminate HTTPS/TLS in front of the container, or pass `-e ZKML_ENV=development` for local non-TLS HTTP testing.
 
 ---
 
@@ -419,6 +426,19 @@ node --check src/zkml_emotion/web/static/js/app.js
 
 > [!NOTE]
 > `test_ezkl_backend_end_to_end_prove_verify_and_tamper_rejection` downloads `kzg.srs` and proves inside the `60s` per-job timeout; offline or slow networks may hit that timeout locally while GitHub CI (`ubuntu-latest`) runs the full 70-test suite.
+
+---
+
+## Packaging & Distribution
+
+`zkml-emotion` separates production runtime, contributor development, QA/SBOM verification, and sanitized AI agent configuration into four distinct layers (see [`docs/PACKAGING.md`](docs/PACKAGING.md) for full details and non-bundleable external requirements):
+
+- **Single-command lifecycle**: [`scripts/install.sh`](scripts/install.sh) (`--mode runtime|dev|wheel`, `--init-env`, `--update`, `--uninstall`, `--dry-run`)
+- **Production container & compose**: [`Dockerfile`](Dockerfile) + [`compose.yaml`](compose.yaml) (read-only rootfs, non-root `10001`, named `zkml_artifacts` volume)
+- **Development environment**: [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json), [`.devcontainer/Dockerfile.dev`](.devcontainer/Dockerfile.dev), and [`compose.dev.yml`](compose.dev.yml)
+- **SBOM, checksums & clean-env QA**: [`scripts/generate_sbom.py`](scripts/generate_sbom.py) (CycloneDX 1.5, SPDX 2.3, `SHA256SUMS`) and [`scripts/verify_packaging.py`](scripts/verify_packaging.py)
+- **Sanitized AI agent templates**: [`.agents/templates/README.md`](.agents/templates/README.md) (zero secrets, tokens, or private history)
+- **Licensing & notices**: [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
 
 ---
 
