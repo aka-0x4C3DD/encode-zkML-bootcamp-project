@@ -6,34 +6,20 @@ engines:
       - "tests/**"
   lizard:
     enabled: true
-    exclude_paths:
-      - "tests/**"
   prospector:
     enabled: true
-    exclude_paths:
-      - "tests/**"
   pylintpython3:
     enabled: true
-    exclude_paths:
-      - "tests/**"
   ruff:
     enabled: true
-    exclude_paths:
-      - "tests/**"
   semgrep:
     enabled: true
-    exclude_paths:
-      - "tests/**"
   opengrep:
     enabled: true
-    exclude_paths:
-      - "tests/**"
   metric:
-    exclude_paths:
-      - "tests/**"
+    enabled: true
   duplication:
-    exclude_paths:
-      - "tests/**"
+    enabled: true
 exclude_paths:
   - "runtime_artifacts/**"
   - ".venv/**"

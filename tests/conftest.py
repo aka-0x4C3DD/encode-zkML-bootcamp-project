@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -20,11 +21,29 @@ from zkml_emotion.domain.models import (
 from zkml_emotion.ml.classifier import AggregatePredictions, aggregate_predictions
 from zkml_emotion.ml.head import save_head_spec_to_npz
 
+APP_JS_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "src"
+    / "zkml_emotion"
+    / "web"
+    / "static"
+    / "js"
+    / "app.js"
+)
+
+
+def extract_csrf_token(html: str) -> str:
+    """Extract the CSRF meta token from rendered index HTML."""
+    match = re.search(r'<meta name="csrf-token" content="([^"]+)"', html)
+    assert match is not None, "CSRF meta token missing from index.html"
+    return match.group(1)
+
 
 class FakePostFetcher:
     """Deterministic offline Bluesky PostFetcher fake."""
 
     def __init__(self, posts: list[PostRecord] | None = None, valid_creds: bool = True) -> None:
+        """Initialize the fake post fetcher with canned posts and credential validity."""
         self.posts = posts or [
             PostRecord(text="I love building private zkML systems on Bluesky!", uri="at://1"),
             PostRecord(text="This security bug makes me furious today.", uri="at://2"),
@@ -39,10 +58,13 @@ class FakePostFetcher:
         limit: int = 20,
         credentials: tuple[str, str] | None = None,
     ) -> list[PostRecord]:
+        """Record the query plan call and return up to ``limit`` canned posts."""
+        del credentials
         self.calls.append((query_plan, limit))
         return list(self.posts[:limit])
 
     def verify_credentials(self, username: str, password: str) -> bool:
+        """Return whether fake credentials are accepted."""
         return self.valid_creds and bool(username.strip()) and bool(password)
 
 
@@ -52,9 +74,11 @@ class FakeEmotionClassifier:
     profile_name: ClassifierProfile = "potion_8m"
 
     def __init__(self, head_spec: ClassificationHeadSpec) -> None:
+        """Store the synthetic classification head specification."""
         self._head_spec = head_spec
 
     def encode(self, texts: Sequence[str]) -> np.ndarray:
+        """Encode input texts into deterministic unit-norm feature vectors."""
         rows: list[np.ndarray] = []
         dim = self._head_spec.input_dim
         for text in texts:
@@ -66,9 +90,11 @@ class FakeEmotionClassifier:
         return np.vstack(rows) if rows else np.empty((0, dim), dtype=np.float32)
 
     def extract_features(self, texts: Sequence[str]) -> np.ndarray:
+        """Return deterministic feature vectors matching ``encode``."""
         return self.encode(texts)
 
     def head_spec(self) -> ClassificationHeadSpec:
+        """Return the classification head specification."""
         return self._head_spec
 
     def aggregate_from_logits(
@@ -76,6 +102,7 @@ class FakeEmotionClassifier:
         posts: Sequence[PostRecord],
         logits: np.ndarray,
     ) -> AggregatePredictions:
+        """Aggregate logits across posts using canonical emotion labels."""
         return aggregate_predictions(posts, logits, labels=self._head_spec.labels)
 
 
@@ -118,13 +145,34 @@ def make_synthetic_head_spec(tmp_dir: Path | None = None) -> ClassificationHeadS
     return spec
 
 
+def make_linear_head_spec(
+    profile_name: ClassifierProfile,
+    *,
+    seed: int = 11,
+    input_dim: int = 64,
+) -> ClassificationHeadSpec:
+    """Create a deterministic linear classification head for profile-switching tests."""
+    rng = np.random.default_rng(seed=seed)
+    return ClassificationHeadSpec(
+        architecture="linear",
+        input_dim=input_dim,
+        output_dim=7,
+        labels=EMOTION_LABELS,
+        w1=rng.normal(0.0, 0.05, size=(7, input_dim)).astype(np.float32),
+        b1=np.zeros((7,), dtype=np.float32),
+        profile_name=profile_name,
+    )
+
+
 @pytest.fixture()
 def synthetic_head_spec(tmp_path: Path) -> ClassificationHeadSpec:
+    """Provide a persisted synthetic polynomial MLP head spec fixture."""
     return make_synthetic_head_spec(tmp_path)
 
 
 @pytest.fixture()
 def test_settings(tmp_path: Path) -> Settings:
+    """Provide offline plaintext settings rooted in a temporary directory."""
     return Settings(
         env="testing",
         base_dir=tmp_path,
@@ -136,6 +184,7 @@ def test_settings(tmp_path: Path) -> Settings:
 
 
 def dummy_breakdown() -> PostEmotionBreakdown:
+    """Return a minimal neutral post emotion breakdown for test fixtures."""
     return PostEmotionBreakdown(
         post_index=0,
         dominant_emotion="neutral",
