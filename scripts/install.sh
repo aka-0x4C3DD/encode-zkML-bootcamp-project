@@ -250,8 +250,8 @@ build_uv_extra_args() {
 
 assert_not_unmanaged_venv() {
   local target_prefix="$1"
-  if [[ -e "${target_prefix}" && ! -f "${target_prefix}/.zkml-emotion-managed" ]]; then
-    if [[ -f "${target_prefix}/pyvenv.cfg" || ! -d "${target_prefix}" || -n "$(ls -A "${target_prefix}" 2>/dev/null)" ]]; then
+  if [[ ( -e "${target_prefix}" || -L "${target_prefix}" ) && ! -f "${target_prefix}/.zkml-emotion-managed" ]]; then
+    if [[ -f "${target_prefix}/pyvenv.cfg" || ! -d "${target_prefix}" || ! -r "${target_prefix}" || -n "$(ls -A "${target_prefix}" 2>/dev/null)" ]]; then
       if [[ "$DRY_RUN" -eq 1 ]]; then
         log "[dry-run] ${target_prefix} exists without .zkml-emotion-managed; real install would refuse."
         return 0
@@ -263,8 +263,10 @@ assert_not_unmanaged_venv() {
 
 install_project_mode() {
   require_uv
-  assert_safe_target "$PREFIX" "--prefix"
-  PREFIX="$(canonical_path "$PREFIX")"
+  local raw_prefix="$PREFIX"
+  assert_safe_target "$raw_prefix" "--prefix"
+  assert_not_unmanaged_venv "$raw_prefix"
+  PREFIX="$(canonical_path "$raw_prefix")"
   assert_not_unmanaged_venv "$PREFIX"
   build_uv_extra_args
 
@@ -338,8 +340,10 @@ resolve_wheel_target() {
 }
 
 install_wheel_mode() {
-  assert_safe_target "$PREFIX" "--prefix"
-  PREFIX="$(canonical_path "$PREFIX")"
+  local raw_prefix="$PREFIX"
+  assert_safe_target "$raw_prefix" "--prefix"
+  assert_not_unmanaged_venv "$raw_prefix"
+  PREFIX="$(canonical_path "$raw_prefix")"
   assert_not_unmanaged_venv "$PREFIX"
   local staging_dir
   staging_dir="$(mktemp -d)"

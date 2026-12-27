@@ -446,3 +446,16 @@ def test_install_sh_refuses_nonempty_unmanaged_directory(tmp_path: Path) -> None
     assert "Refusing to overwrite unmanaged existing" in proc.stderr
     assert not (nonempty / ".zkml-emotion-managed").exists()
     assert (nonempty / "keep.txt").read_text(encoding="utf-8") == "important"
+
+    (tmp_path / "dangling_link").symlink_to(tmp_path / "missing_target")
+    dangling_proc = subprocess.run(  # nosec B603, B607
+        ["bash", "scripts/install.sh", "--mode", "wheel", "--prefix", "./dangling_link"],  # noqa: S607
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert dangling_proc.returncode != 0
+    assert "Refusing to overwrite unmanaged existing" in dangling_proc.stderr
+    assert not (tmp_path / "missing_target").exists()

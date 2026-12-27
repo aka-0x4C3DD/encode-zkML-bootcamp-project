@@ -14,8 +14,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 devgroup \
     && useradd --uid 10001 --gid 10001 --create-home --shell /bin/bash devuser \
-    && mkdir -p /workspace/.venv /tmp/.cache/huggingface \
-    && chown -R devuser:devgroup /workspace /tmp/.cache
+    && mkdir -p /workspace/.venv /tmp/.cache/huggingface /tmp/runtime_artifacts \
+    && chown -R devuser:devgroup /workspace /tmp/.cache /tmp/runtime_artifacts
 
 WORKDIR /workspace
 
