@@ -359,10 +359,15 @@ def test_semantic_reranker_empty_invalid_shapes_and_fallback() -> None:
     assert [post.uri for post in fallback] == ["at://1", "at://3"]
 
 
-def test_secret_redacting_filter_and_configure_logging_idempotency(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify SecretRedactingFilter scrubbing and idempotent configure_logging initialization."""
+def _count_redacting_filters(handlers: Sequence[logging.Handler]) -> int:
+    """Count SecretRedactingFilter instances attached across the given handlers."""
+    return sum(
+        isinstance(flt, SecretRedactingFilter) for handler in handlers for flt in handler.filters
+    )
+
+
+def test_secret_redacting_filter_scrubs_secrets_and_preserves_clean_records() -> None:
+    """Verify SecretRedactingFilter scrubs sensitive tokens while leaving clean records intact."""
     redactor = SecretRedactingFilter()
     secret_record = logging.LogRecord(
         name="zkml.test",
@@ -389,26 +394,24 @@ def test_secret_redacting_filter_and_configure_logging_idempotency(
     assert redactor.filter(clean_record) is True
     assert clean_record.getMessage() == "Healthy offline analysis batch"
 
+
+def test_configure_logging_initializes_and_is_idempotent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify configure_logging attaches one redacting filter per handler without leaking state."""
     root = logging.getLogger()
     monkeypatch.setattr(root, "handlers", [])
+    monkeypatch.setattr(root, "level", root.level)
     try:
         configure_logging("INFO")
-        assert len(root.handlers) >= 1
-        filter_count = sum(
-            isinstance(flt, SecretRedactingFilter)
-            for handler in root.handlers
-            for flt in handler.filters
-        )
-        assert filter_count == len(root.handlers)
+        first_handler_count = len(root.handlers)
+        assert first_handler_count >= 1
+        assert _count_redacting_filters(root.handlers) == first_handler_count
 
         configure_logging("DEBUG")
         assert root.level == logging.DEBUG
-        second_count = sum(
-            isinstance(flt, SecretRedactingFilter)
-            for handler in root.handlers
-            for flt in handler.filters
-        )
-        assert second_count == len(root.handlers)
+        assert len(root.handlers) == first_handler_count
+        assert _count_redacting_filters(root.handlers) == first_handler_count
     finally:
         for handler in list(root.handlers):
             handler.close()
