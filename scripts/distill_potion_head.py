@@ -11,10 +11,10 @@ from typing import Any
 
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 from huggingface_hub import hf_hub_download, snapshot_download
 from model2vec import StaticModel
+from torch import nn
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
 from zkml_emotion.config import Settings

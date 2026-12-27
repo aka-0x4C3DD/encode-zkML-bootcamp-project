@@ -51,7 +51,7 @@ def _extract_payload() -> dict[str, Any]:
     if request.is_json:
         raw = request.get_json(silent=True)
         return raw if isinstance(raw, dict) else {}
-    return {k: v for k, v in request.form.items()}
+    return dict(request.form.items())
 
 
 def register_routes(app: Flask, limiter: Limiter) -> None:
