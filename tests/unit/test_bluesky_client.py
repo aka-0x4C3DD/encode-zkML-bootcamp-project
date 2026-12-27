@@ -65,6 +65,7 @@ def test_unauthenticated_search_uses_public_appview_and_dedups_deterministically
     created: list[_FakeATProtoClient] = []
 
     def factory(**kwargs):
+        """Create and record a fake ATProto client instance."""
         c = _FakeATProtoClient(**kwargs)
         created.append(c)
         return c

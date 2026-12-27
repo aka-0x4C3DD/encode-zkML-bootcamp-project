@@ -14,7 +14,8 @@ import pytest
 from pydantic import ValidationError as PydanticValidationError
 
 from zkml_emotion.domain.exceptions import ModelLoadError, PrivacyBackendError, ValidationError
-from zkml_emotion.domain.models import EMOTION_LABELS, ClassificationHeadSpec
+from zkml_emotion.domain.models import EMOTION_LABELS, ClassificationHeadSpec, PostRecord
+from zkml_emotion.ml.classifier import aggregate_predictions
 from zkml_emotion.ml.head import (
     compute_file_sha256,
     forward_head,
@@ -251,3 +252,16 @@ def test_unpack_frames_rejects_malformed_headers_counts_and_truncation(
     oversized_payload = struct.pack("<4sBI", b"ZKF1", 1, 0) + (b"\x00" * 40)
     with pytest.raises(PrivacyBackendError, match="exceeds maximum allowed byte size"):
         unpack_frames(oversized_payload)
+
+
+def test_aggregate_predictions_empty_posts_and_shape_mismatch() -> None:
+    """Verify aggregate_predictions returns neutral defaults for empty posts and guards shapes."""
+    empty_result = aggregate_predictions([], np.empty((0, 7), dtype=np.float32))
+    assert empty_result.overall_emotion == "neutral"
+    assert empty_result.emotions_data == []
+    assert empty_result.emotion_counts == dict.fromkeys(EMOTION_LABELS, 0)
+    assert empty_result.emotion_scores == dict.fromkeys(EMOTION_LABELS, 0.0)
+
+    posts = [PostRecord(text="Private emotion check", uri="at://empty-check/1")]
+    with pytest.raises(ModelLoadError, match="does not match"):
+        aggregate_predictions(posts, np.zeros((2, 7), dtype=np.float32))
