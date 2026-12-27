@@ -10,8 +10,9 @@ import json
 import os
 import re
 import shutil
-import subprocess  # nosec B404 - invokes validated local uv/git executables with shell=False
+import subprocess  # nosec B404 - invokes static uv export commands with shell=False
 import sys
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Any
@@ -20,22 +21,21 @@ _REPO_SLUG = "https://github.com/aka-0x4C3DD/encode-zkML-bootcamp-project"
 _SPDX_ID_RE = re.compile(r"[^A-Za-z0-9.-]+")
 
 
-def _resolve_epoch(repo_root: Path) -> int:
-    """Resolve deterministic build timestamp from SOURCE_DATE_EPOCH or git HEAD."""
+def _resolve_epoch() -> int:
+    """Resolve deterministic build timestamp from SOURCE_DATE_EPOCH or fixed default."""
     raw_env = os.environ.get("SOURCE_DATE_EPOCH", "").strip()
-    if raw_env:
-        return int(raw_env)
-    git_bin = shutil.which("git")
-    if git_bin and (repo_root / ".git").exists():
-        proc = subprocess.run(  # noqa: S603  # nosec B603 - fixed git args, shell=False
-            [git_bin, "-C", str(repo_root), "log", "-1", "--format=%ct"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode == 0 and proc.stdout.strip().isdigit():
-            return int(proc.stdout.strip())
-    return 1767225600
+    return int(raw_env) if raw_env else 1767225600
+
+
+def _resolve_safe_dir(raw_path: Path, repo_root: Path) -> Path:
+    """Resolve directory path and enforce containment within repo_root or system tempdir."""
+    base = repo_root.resolve()
+    candidate = raw_path if raw_path.is_absolute() else (base / raw_path)
+    resolved = candidate.resolve()
+    allowed_roots = (base, Path(tempfile.gettempdir()).resolve())
+    if not any(resolved == root or resolved.is_relative_to(root) for root in allowed_roots):
+        raise ValueError(f"Unsafe directory outside repo or temp root: {resolved}")
+    return resolved
 
 
 def _iso_utc(epoch: int) -> str:
@@ -51,28 +51,46 @@ def _deterministic_uuid(variant: str, epoch: int, kind: str) -> str:
 
 def _run_uv_cdx_export(repo_root: Path, variant: str) -> dict[str, Any]:
     """Export CycloneDX 1.5 JSON for core or runtime (fhe+zkp) dependency graph."""
-    uv_bin = shutil.which("uv")
-    if not uv_bin:
+    if not shutil.which("uv"):
         raise RuntimeError("'uv' executable not found on PATH.")
-    cmd = [
-        uv_bin,
-        "export",
-        "--frozen",
-        "--no-dev",
-        "--preview-features",
-        "sbom-export",
-        "--format",
-        "cyclonedx1.5",
-    ]
     if variant == "runtime":
-        cmd.extend(["--extra", "fhe", "--extra", "zkp"])
-    proc = subprocess.run(  # noqa: S603  # nosec B603 - validated uv_bin and static flags, shell=False
-        cmd,
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+        proc = subprocess.run(  # nosec B603, B607 - static args, shell=False
+            [  # noqa: S607
+                "uv",
+                "export",
+                "--frozen",
+                "--no-dev",
+                "--extra",
+                "fhe",
+                "--extra",
+                "zkp",
+                "--preview-features",
+                "sbom-export",
+                "--format",
+                "cyclonedx1.5",
+            ],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    else:
+        proc = subprocess.run(  # nosec B603, B607 - static args, shell=False
+            [  # noqa: S607
+                "uv",
+                "export",
+                "--frozen",
+                "--no-dev",
+                "--preview-features",
+                "sbom-export",
+                "--format",
+                "cyclonedx1.5",
+            ],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
     return dict(json.loads(proc.stdout))
 
 
@@ -279,20 +297,22 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
 
 def generate_all(repo_root: Path, out_dir: Path, dist_dir: Path | None) -> Path:
     """Generate CycloneDX 1.5 + SPDX 2.3 SBOMs and sorted SHA256SUMS."""
-    out_dir.mkdir(parents=True, exist_ok=True)
-    epoch = _resolve_epoch(repo_root)
+    safe_out_dir = _resolve_safe_dir(out_dir, repo_root)
+    safe_dist_dir = _resolve_safe_dir(dist_dir, repo_root) if dist_dir is not None else None
+    safe_out_dir.mkdir(parents=True, exist_ok=True)
+    epoch = _resolve_epoch()
     sbom_files: list[Path] = []
     for variant in ("core", "runtime"):
         cdx = _normalize_cyclonedx(_run_uv_cdx_export(repo_root, variant), variant, epoch)
         spdx = _cyclonedx_to_spdx(cdx, variant, epoch)
-        cdx_path = out_dir / f"zkml-emotion-{variant}.cdx.json"
-        spdx_path = out_dir / f"zkml-emotion-{variant}.spdx.json"
+        cdx_path = safe_out_dir / f"zkml-emotion-{variant}.cdx.json"
+        spdx_path = safe_out_dir / f"zkml-emotion-{variant}.spdx.json"
         _write_json(cdx_path, cdx)
         _write_json(spdx_path, spdx)
         sbom_files.extend([cdx_path, spdx_path])
 
-    checksums_path = out_dir / "SHA256SUMS"
-    targets = _collect_checksum_targets(dist_dir, sbom_files)
+    checksums_path = safe_out_dir / "SHA256SUMS"
+    targets = _collect_checksum_targets(safe_dist_dir, sbom_files)
     _write_sha256sums(checksums_path, targets)
     return checksums_path
 
@@ -310,9 +330,9 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for SBOM generation and SHA-256 verification."""
     args = _parse_args(argv)
     repo_root = Path(__file__).resolve().parents[1]
-    out_dir = args.out_dir if args.out_dir.is_absolute() else (repo_root / args.out_dir)
-    dist_dir = args.dist_dir if args.dist_dir.is_absolute() else (repo_root / args.dist_dir)
-    checksums_path = out_dir / "SHA256SUMS"
+    safe_out_dir = _resolve_safe_dir(args.out_dir, repo_root)
+    safe_dist_dir = _resolve_safe_dir(args.dist_dir, repo_root)
+    checksums_path = safe_out_dir / "SHA256SUMS"
 
     if args.verify_only:
         rc = _verify_sha256sums(checksums_path)
@@ -320,7 +340,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[sbom] Verified SHA256SUMS at {checksums_path}")
         return rc
 
-    generated = generate_all(repo_root, out_dir, dist_dir)
+    generated = generate_all(repo_root, safe_out_dir, safe_dist_dir)
     rc = _verify_sha256sums(generated)
     if rc == 0:
         print(f"[sbom] Generated and verified SBOMs + {generated}")

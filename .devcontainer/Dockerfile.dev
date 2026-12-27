@@ -7,8 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     UV_LINK_MODE=copy \
     TMPDIR=/tmp \
     HF_HOME=/tmp/.cache/huggingface \
-    XDG_CACHE_HOME=/tmp/.cache \
-    ZKML_ENV=development
+    XDG_CACHE_HOME=/tmp/.cache
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git ca-certificates shellcheck \

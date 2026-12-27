@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import subprocess  # nosec B404 - unit test helper invokes uv/bash with shell=False
+import subprocess  # nosec B404 - invokes static uv/bash test commands with shell=False
 import tarfile
 import zipfile
 from pathlib import Path
@@ -18,30 +18,36 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 INSTALL_SH = REPO_ROOT / "scripts" / "install.sh"
 
 
-def _run_bash(
-    cmd: list[str],
-    cwd: Path | None = None,
-    env: dict[str, str] | None = None,
-) -> subprocess.CompletedProcess[str]:
-    """Run a script command safely with shell=False."""
-    return subprocess.run(  # noqa: S603  # nosec B603 - test-controlled args, shell=False
-        cmd,
-        cwd=cwd or REPO_ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+def _stage_install_fixture(tmp_path: Path) -> None:
+    """Stage install.sh and .env.example inside an isolated temporary repo."""
+    (tmp_path / "scripts").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(INSTALL_SH, tmp_path / "scripts" / "install.sh")
+    (tmp_path / ".env.example").write_text("ZKML_ENV=development\n", encoding="utf-8")
 
 
 def test_wheel_and_sdist_build_assets_and_exclusions(tmp_path: Path) -> None:
     """Build wheel and sdist into tmp_path and verify assets, notices, and exclusions."""
-    uv_bin = shutil.which("uv")
-    assert uv_bin is not None
-    dist_dir = tmp_path / "dist"
-    proc = _run_bash([uv_bin, "build", "--no-sources", "--out-dir", str(dist_dir)])
+    assert shutil.which("uv") is not None
+    src_build = tmp_path / "src_build"
+    src_build.mkdir()
+    for name in ("pyproject.toml", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"):
+        shutil.copy2(REPO_ROOT / name, src_build / name)
+    shutil.copytree(
+        REPO_ROOT / "src",
+        src_build / "src",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+
+    proc = subprocess.run(  # nosec B603, B607
+        ["uv", "build", "--no-sources", "--out-dir", "../dist"],  # noqa: S607
+        cwd=src_build,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     assert proc.returncode == 0, proc.stderr
 
+    dist_dir = tmp_path / "dist"
     wheel_path = next(dist_dir.glob("*.whl"))
     sdist_path = next(dist_dir.glob("*.tar.gz"))
     verify_packaging.inspect_wheel_archive(wheel_path)
@@ -63,16 +69,19 @@ def test_verify_packaging_forbidden_entry_rules() -> None:
     assert not verify_packaging._has_forbidden_entry("src/zkml_emotion/config.py")
 
 
-def test_generate_sbom_deterministic_and_tamper_detection(
+def test_generate_sbom_deterministic_and_path_guard(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify CycloneDX/SPDX SBOM determinism, runtime-only scope, and SHA256 verification."""
+    """Verify CycloneDX/SPDX SBOM determinism, runtime scope, path guard, and SHA256."""
     monkeypatch.setenv("SOURCE_DATE_EPOCH", "1767225600")
     dist_dir = tmp_path / "dist"
     dist_dir.mkdir()
     (dist_dir / "zkml_emotion-1.0.0-py3-none-any.whl").write_bytes(b"wheel-bytes")
     (dist_dir / "zkml_emotion-1.0.0.tar.gz").write_bytes(b"sdist-bytes")
+
+    with pytest.raises(ValueError, match="Unsafe directory"):
+        generate_sbom._resolve_safe_dir(Path("/etc/zkml-unsafe"), REPO_ROOT)
 
     out1 = tmp_path / "sbom1"
     out2 = tmp_path / "sbom2"
@@ -103,59 +112,182 @@ def test_generate_sbom_deterministic_and_tamper_detection(
     assert generate_sbom.main(["--out-dir", str(out1), "--verify-only"]) == 1
 
 
-def test_install_sh_help_dry_run_and_init_env(tmp_path: Path) -> None:
-    """Verify install.sh --help, --dry-run, invalid flags, and non-destructive --init-env."""
-    help_proc = _run_bash(["bash", str(INSTALL_SH), "--help"])
+def test_install_sh_help_dry_run_update_and_init_env(tmp_path: Path) -> None:
+    """Verify install.sh --help, --dry-run, --update, and non-destructive --init-env."""
+    help_proc = subprocess.run(  # nosec B603, B607
+        ["bash", "scripts/install.sh", "--help"],  # noqa: S607
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     assert help_proc.returncode == 0
     assert "--mode" in help_proc.stdout
 
-    dry_proc = _run_bash(["bash", str(INSTALL_SH), "--mode", "runtime", "--dry-run"])
+    dry_proc = subprocess.run(  # nosec B603, B607
+        ["bash", "scripts/install.sh", "--mode", "runtime", "--update", "--dry-run"],  # noqa: S607
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     assert dry_proc.returncode == 0
-    assert "uv sync --frozen --no-build --no-dev" in dry_proc.stdout
+    assert "uv sync --frozen --no-build --reinstall --no-dev" in dry_proc.stdout
 
-    for bad_extras in ("bogus", "fhe,", ",fhe", "fhe,,zkp"):
-        bad_proc = _run_bash(["bash", str(INSTALL_SH), "--extras", bad_extras])
-        assert bad_proc.returncode != 0
-
-    iso_repo = tmp_path / "repo"
-    (iso_repo / "scripts").mkdir(parents=True)
-    shutil.copy2(INSTALL_SH, iso_repo / "scripts" / "install.sh")
-    (iso_repo / ".env.example").write_text("ZKML_ENV=development\n", encoding="utf-8")
-
-    init_proc = _run_bash(
-        ["bash", str(iso_repo / "scripts" / "install.sh"), "--init-env", "--dry-run"],
-        cwd=iso_repo,
+    _stage_install_fixture(tmp_path)
+    init_proc = subprocess.run(  # nosec B603, B607
+        ["bash", "scripts/install.sh", "--init-env", "--dry-run"],  # noqa: S607
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
     )
     assert init_proc.returncode == 0
-    assert not (iso_repo / ".env").exists()
+    assert not (tmp_path / ".env").exists()
 
-    (iso_repo / ".env").write_text("CUSTOM=keep\n", encoding="utf-8")
-    reinit_proc = _run_bash(
-        [
-            "bash",
-            str(iso_repo / "scripts" / "install.sh"),
-            "--mode",
-            "runtime",
-            "--init-env",
-            "--dry-run",
-        ],
-        cwd=iso_repo,
+    (tmp_path / ".env").write_text("CUSTOM=keep\n", encoding="utf-8")
+    reinit_proc = subprocess.run(  # nosec B603, B607
+        ["bash", "scripts/install.sh", "--mode", "runtime", "--init-env", "--dry-run"],  # noqa: S607
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
     )
     assert reinit_proc.returncode == 0
-    assert (iso_repo / ".env").read_text(encoding="utf-8") == "CUSTOM=keep\n"
+    assert (tmp_path / ".env").read_text(encoding="utf-8") == "CUSTOM=keep\n"
 
 
-def test_install_sh_uninstall_safety_guards(tmp_path: Path) -> None:
-    """Refuse protected or unmanaged paths and safely remove only marked venvs."""
-    home_dir = os.environ.get("HOME", str(tmp_path))
-    for bad_prefix in ("", "/", ".", "..", home_dir, str(REPO_ROOT)):
-        proc = _run_bash(["bash", str(INSTALL_SH), "--uninstall", "--prefix", bad_prefix])
-        assert proc.returncode != 0
+def test_install_sh_rejects_invalid_and_empty_extras() -> None:
+    """Reject unknown extras and leading, trailing, or consecutive commas in --extras."""
+    assert (
+        subprocess.run(  # nosec B603, B607
+            ["bash", "scripts/install.sh", "--extras", "bogus"],  # noqa: S607
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        ).returncode
+        != 0
+    )
+    assert (
+        subprocess.run(  # nosec B603, B607
+            ["bash", "scripts/install.sh", "--extras", "fhe,"],  # noqa: S607
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        ).returncode
+        != 0
+    )
+    assert (
+        subprocess.run(  # nosec B603, B607
+            ["bash", "scripts/install.sh", "--extras", ",fhe"],  # noqa: S607
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        ).returncode
+        != 0
+    )
+    assert (
+        subprocess.run(  # nosec B603, B607
+            ["bash", "scripts/install.sh", "--extras", "fhe,,zkp"],  # noqa: S607
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        ).returncode
+        != 0
+    )
 
+
+def test_install_sh_refuses_basic_protected_paths(tmp_path: Path) -> None:
+    """Refuse empty, root, current, and parent paths for --uninstall --prefix."""
+    _stage_install_fixture(tmp_path)
+    assert (
+        subprocess.run(  # nosec B603, B607
+            ["bash", "scripts/install.sh", "--uninstall", "--prefix", ""],  # noqa: S607
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        ).returncode
+        != 0
+    )
+    assert (
+        subprocess.run(  # nosec B603, B607
+            ["bash", "scripts/install.sh", "--uninstall", "--prefix", "/"],  # noqa: S607
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        ).returncode
+        != 0
+    )
+    assert (
+        subprocess.run(  # nosec B603, B607
+            ["bash", "scripts/install.sh", "--uninstall", "--prefix", "."],  # noqa: S607
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        ).returncode
+        != 0
+    )
+    assert (
+        subprocess.run(  # nosec B603, B607
+            ["bash", "scripts/install.sh", "--uninstall", "--prefix", ".."],  # noqa: S607
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        ).returncode
+        != 0
+    )
+
+
+def test_install_sh_refuses_symlinked_protected_paths(tmp_path: Path) -> None:
+    """Refuse symlinked HOME and repository root targets for --uninstall --prefix."""
+    _stage_install_fixture(tmp_path)
+    home_path = Path(os.environ.get("HOME", str(tmp_path))).resolve()
+    (tmp_path / "home_link").symlink_to(home_path)
+    (tmp_path / "repo_link").symlink_to(REPO_ROOT)
+
+    assert (
+        subprocess.run(  # nosec B603, B607
+            ["bash", "scripts/install.sh", "--uninstall", "--prefix", "./home_link"],  # noqa: S607
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        ).returncode
+        != 0
+    )
+    assert (
+        subprocess.run(  # nosec B603, B607
+            ["bash", "scripts/install.sh", "--uninstall", "--prefix", "./repo_link"],  # noqa: S607
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        ).returncode
+        != 0
+    )
+
+
+def test_install_sh_uninstall_and_purge_artifacts_safety(tmp_path: Path) -> None:
+    """Remove only marked venvs and managed artifact subdirectories."""
+    _stage_install_fixture(tmp_path)
     unmanaged = tmp_path / "unmanaged_venv"
     unmanaged.mkdir()
     (unmanaged / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
-    unmanaged_proc = _run_bash(["bash", str(INSTALL_SH), "--uninstall", "--prefix", str(unmanaged)])
+    unmanaged_proc = subprocess.run(  # nosec B603, B607
+        ["bash", "scripts/install.sh", "--uninstall", "--prefix", "./unmanaged_venv"],  # noqa: S607
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     assert unmanaged_proc.returncode != 0
     assert unmanaged.is_dir()
 
@@ -163,10 +295,30 @@ def test_install_sh_uninstall_safety_guards(tmp_path: Path) -> None:
     managed.mkdir()
     (managed / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
     (managed / ".zkml-emotion-managed").write_text("zkml-emotion-managed\n", encoding="utf-8")
+    artifacts_dir = tmp_path / "runtime_artifacts"
+    (artifacts_dir / "models").mkdir(parents=True)
+    (artifacts_dir / "fhe").mkdir(parents=True)
+    (artifacts_dir / "custom_keep.txt").write_text("preserve", encoding="utf-8")
     sibling = tmp_path / "keep_sibling.txt"
     sibling.write_text("safe", encoding="utf-8")
 
-    ok_proc = _run_bash(["bash", str(INSTALL_SH), "--uninstall", "--prefix", str(managed)])
+    ok_proc = subprocess.run(  # nosec B603, B607
+        [  # noqa: S607
+            "bash",
+            "scripts/install.sh",
+            "--uninstall",
+            "--purge-artifacts",
+            "--prefix",
+            "./managed_venv",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     assert ok_proc.returncode == 0, ok_proc.stderr
     assert not managed.exists()
+    assert not (artifacts_dir / "models").exists()
+    assert not (artifacts_dir / "fhe").exists()
+    assert (artifacts_dir / "custom_keep.txt").read_text(encoding="utf-8") == "preserve"
     assert sibling.read_text(encoding="utf-8") == "safe"

@@ -6,7 +6,7 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
-import subprocess  # nosec B404 - invokes validated uv/venv executables with shell=False
+import subprocess  # nosec B404 - invokes static uv and venv executables with shell=False
 import tarfile
 import tempfile
 import zipfile
@@ -38,34 +38,19 @@ FORBIDDEN_ARCHIVE_PREFIXES = (
     "dist/",
 )
 
+_STAGE_BUILD_FILES = (
+    "pyproject.toml",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+)
 
-def _find_uv() -> str:
-    """Return path to the uv binary or raise RuntimeError."""
-    uv_bin = shutil.which("uv")
-    if not uv_bin:
-        raise RuntimeError("'uv' executable not found on PATH.")
-    return uv_bin
 
-
-def _run_checked(
-    cmd: list[str],
-    *,
-    cwd: Path,
-    env: dict[str, str] | None = None,
-) -> subprocess.CompletedProcess[str]:
-    """Execute a subprocess command without shell=True and check exit code."""
-    try:
-        return subprocess.run(  # noqa: S603  # nosec B603 - validated binary, shell=False
-            cmd,
-            cwd=cwd,
-            env=env,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-    except subprocess.CalledProcessError as exc:
-        msg = f"Command failed ({exc.returncode}): {' '.join(cmd)}\n{exc.stderr}"
-        raise RuntimeError(msg) from exc
+def _check_proc(proc: subprocess.CompletedProcess[str]) -> subprocess.CompletedProcess[str]:
+    """Raise a diagnostic RuntimeError if a completed subprocess failed."""
+    if proc.returncode != 0:
+        raise RuntimeError(f"Command failed ({proc.returncode}): {proc.args}\n{proc.stderr}")
+    return proc
 
 
 def _has_forbidden_entry(entry_name: str) -> bool:
@@ -136,10 +121,12 @@ def _build_clean_env(
     isolated_tmp = tmp_root / "tmp"
     isolated_home.mkdir(parents=True, exist_ok=True)
     isolated_tmp.mkdir(parents=True, exist_ok=True)
+    uv_cache = os.environ.get("UV_CACHE_DIR", "").strip() or str(Path.home() / ".cache" / "uv")
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(isolated_home),
         "TMPDIR": str(isolated_tmp),
+        "UV_CACHE_DIR": uv_cache,
         "UV_LINK_MODE": "copy",
     }
     if hf_home is not None:
@@ -149,101 +136,279 @@ def _build_clean_env(
     return env
 
 
-def _verify_base_dir_and_cli(
-    venv_bin: Path,
-    workdir: Path,
-    env: dict[str, str],
-) -> None:
+def _stage_minimal_build_context(repo_root: Path, src_build: Path) -> None:
+    """Copy only packaging build inputs into an isolated temporary build directory."""
+    src_build.mkdir(parents=True, exist_ok=True)
+    for rel_name in _STAGE_BUILD_FILES:
+        shutil.copy2(repo_root / rel_name, src_build / rel_name)
+    shutil.copytree(
+        repo_root / "src",
+        src_build / "src",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+
+
+def _create_isolated_venv(py_ver: str, tmp_root: Path, env: dict[str, str]) -> None:
+    """Create clean virtual environment for the configured Python cycle."""
+    if py_ver == "3.13":
+        proc = subprocess.run(  # nosec B603, B607
+            ["uv", "venv", "--python", "3.13", "venv"],  # noqa: S607
+            cwd=tmp_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    elif py_ver == "3.12":
+        proc = subprocess.run(  # nosec B603, B607
+            ["uv", "venv", "--python", "3.12", "venv"],  # noqa: S607
+            cwd=tmp_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    else:
+        proc = subprocess.run(  # nosec B603, B607
+            ["uv", "venv", "--python", "3.14", "venv"],  # noqa: S607
+            cwd=tmp_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    _check_proc(proc)
+
+
+def _install_wheel(tmp_root: Path, env: dict[str, str], offline: bool) -> None:
+    """Install built wheel from dist/ into venv using static uv pip arguments."""
+    if offline:
+        proc = subprocess.run(  # nosec B603, B607
+            [  # noqa: S607
+                "uv",
+                "pip",
+                "install",
+                "--python",
+                "venv/bin/python",
+                "--offline",
+                "--find-links",
+                "dist",
+                "zkml-emotion",
+            ],
+            cwd=tmp_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    else:
+        proc = subprocess.run(  # nosec B603, B607
+            [  # noqa: S607
+                "uv",
+                "pip",
+                "install",
+                "--python",
+                "venv/bin/python",
+                "--find-links",
+                "dist",
+                "zkml-emotion",
+            ],
+            cwd=tmp_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    _check_proc(proc)
+
+
+def _verify_base_dir_and_cli(workdir: Path, env: dict[str, str]) -> None:
     """Verify CLI entrypoint and non-checkout Settings().base_dir resolution."""
-    _run_checked([str(venv_bin / "zkml-emotion"), "--help"], cwd=workdir, env=env)
-    check_code = (
-        "from pathlib import Path; "
-        "from zkml_emotion.config import Settings; "
-        "s = Settings(); "
-        "assert s.base_dir.resolve() == Path.cwd().resolve(), s.base_dir"
+    _check_proc(
+        subprocess.run(  # noqa: S603, S607  # nosec B603, B607
+            ["../venv/bin/zkml-emotion", "--help"],
+            cwd=workdir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
     )
-    _run_checked([str(venv_bin / "python"), "-c", check_code], cwd=workdir, env=env)
+    _check_proc(
+        subprocess.run(  # noqa: S603, S607  # nosec B603, B607
+            [
+                "../venv/bin/python",
+                "-c",
+                "from pathlib import Path; from zkml_emotion.config import Settings; "
+                "s = Settings(); assert s.base_dir.resolve() == Path.cwd().resolve(), s.base_dir",
+            ],
+            cwd=workdir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    )
 
 
-def _verify_real_backend_and_health(
-    venv_bin: Path,
-    workdir: Path,
-    env: dict[str, str],
-) -> None:
+def _verify_real_backend_and_health(workdir: Path, env: dict[str, str]) -> None:
     """Run real export-model, plaintext prepare-backend --check, and Flask /health."""
-    cli_bin = str(venv_bin / "zkml-emotion")
-    _run_checked([cli_bin, "export-model"], cwd=workdir, env=env)
-    _run_checked([cli_bin, "prepare-backend", "--backend", "plaintext"], cwd=workdir, env=env)
-    _run_checked(
-        [cli_bin, "prepare-backend", "--backend", "plaintext", "--check"],
-        cwd=workdir,
-        env=env,
+    _check_proc(
+        subprocess.run(  # noqa: S603, S607  # nosec B603, B607
+            ["../venv/bin/zkml-emotion", "export-model"],
+            cwd=workdir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
     )
-    health_code = (
-        "from zkml_emotion.web import create_app; "
-        "app = create_app(); "
-        "resp = app.test_client().get('/health'); "
-        "assert resp.status_code == 200, (resp.status_code, resp.get_json())"
+    _check_proc(
+        subprocess.run(  # noqa: S603, S607  # nosec B603, B607
+            ["../venv/bin/zkml-emotion", "prepare-backend", "--backend", "plaintext"],
+            cwd=workdir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
     )
-    _run_checked([str(venv_bin / "python"), "-c", health_code], cwd=workdir, env=env)
+    _check_proc(
+        subprocess.run(  # noqa: S603, S607  # nosec B603, B607
+            ["../venv/bin/zkml-emotion", "prepare-backend", "--backend", "plaintext", "--check"],
+            cwd=workdir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    )
+    _check_proc(
+        subprocess.run(  # noqa: S603, S607  # nosec B603, B607
+            [
+                "../venv/bin/python",
+                "-c",
+                "from zkml_emotion.web import create_app; app = create_app(); "
+                "resp = app.test_client().get('/health'); "
+                "assert resp.status_code == 200, (resp.status_code, resp.get_json())",
+            ],
+            cwd=workdir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    )
 
 
-def _verify_offline_health_smoke(
-    venv_bin: Path,
-    workdir: Path,
-    env: dict[str, str],
-) -> None:
+def _verify_offline_health_smoke(workdir: Path, env: dict[str, str]) -> None:
     """Verify Flask /health returns 200 using an offline plaintext stub when HF is absent."""
-    smoke_code = (
-        "from pathlib import Path; "
-        "from zkml_emotion.config import Settings; "
-        "from zkml_emotion.domain.models import ClassificationHeadSpec, EMOTION_LABELS; "
-        "from zkml_emotion.ml.head import load_head_spec_from_npz; "
-        "from zkml_emotion.ml.classifier import DEFAULT_HEAD_NPZ, DEFAULT_HEAD_MANIFEST; "
-        "from zkml_emotion.services.pipeline import AnalysisService; "
-        "from zkml_emotion.web import create_app; "
-        "spec = load_head_spec_from_npz(DEFAULT_HEAD_NPZ, DEFAULT_HEAD_MANIFEST); "
-        "class StubClassifier:\n"
-        "    profile_name = 'potion_8m'\n"
-        "    def head_spec(self): return spec\n"
-        "s = Settings(env='testing', privacy_backend='plaintext', rate_limit_enabled=False); "
-        "svc = AnalysisService(settings=s, classifier=StubClassifier()); "
-        "svc.prepare_backend('plaintext'); "
-        "app = create_app(settings=s, service=svc); "
-        "resp = app.test_client().get('/health'); "
-        "assert resp.status_code == 200, resp.get_json()"
+    _check_proc(
+        subprocess.run(  # noqa: S603, S607  # nosec B603, B607
+            [
+                "../venv/bin/python",
+                "-c",
+                "from zkml_emotion.config import Settings; "
+                "from zkml_emotion.ml.head import load_head_spec_from_npz; "
+                "from zkml_emotion.ml.classifier import DEFAULT_HEAD_NPZ, DEFAULT_HEAD_MANIFEST; "
+                "from zkml_emotion.services.pipeline import AnalysisService; "
+                "from zkml_emotion.web import create_app; "
+                "spec = load_head_spec_from_npz(DEFAULT_HEAD_NPZ, DEFAULT_HEAD_MANIFEST); "
+                "class StubClassifier:\n"
+                "    profile_name = 'potion_8m'\n"
+                "    def head_spec(self): return spec\n"
+                "s = Settings(\n"
+                "    env='testing', privacy_backend='plaintext', rate_limit_enabled=False\n"
+                "); "
+                "svc = AnalysisService(settings=s, classifier=StubClassifier()); "
+                "svc.prepare_backend('plaintext'); "
+                "app = create_app(settings=s, service=svc); "
+                "resp = app.test_client().get('/health'); "
+                "assert resp.status_code == 200, resp.get_json()",
+            ],
+            cwd=workdir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
     )
-    _run_checked([str(venv_bin / "python"), "-c", smoke_code], cwd=workdir, env=env)
 
 
-def _verify_upgrade_and_uninstall(
-    uv_bin: str,
-    venv_python: Path,
-    wheel_path: Path,
-    workdir: Path,
-    offline: bool,
-) -> None:
-    """Verify wheel reinstall upgrade and clean uninstall preserving user files."""
+def _verify_reinstall_upgrade(workdir: Path, env: dict[str, str], offline: bool) -> None:
+    """Verify wheel reinstall upgrade inside the isolated venv."""
+    if offline:
+        reinstall = subprocess.run(  # nosec B603, B607
+            [  # noqa: S607
+                "uv",
+                "pip",
+                "install",
+                "--python",
+                "../venv/bin/python",
+                "--reinstall-package",
+                "zkml-emotion",
+                "--offline",
+                "--find-links",
+                "../dist",
+                "zkml-emotion",
+            ],
+            cwd=workdir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    else:
+        reinstall = subprocess.run(  # nosec B603, B607
+            [  # noqa: S607
+                "uv",
+                "pip",
+                "install",
+                "--python",
+                "../venv/bin/python",
+                "--reinstall-package",
+                "zkml-emotion",
+                "--find-links",
+                "../dist",
+                "zkml-emotion",
+            ],
+            cwd=workdir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    _check_proc(reinstall)
+
+
+def _verify_clean_uninstall(workdir: Path, env: dict[str, str]) -> None:
+    """Verify clean uninstall removes zkml_emotion while preserving user files."""
     sentinel = workdir / "user_preserved.txt"
     sentinel.write_text("keep-me\n", encoding="utf-8")
 
-    reinstall_cmd = [uv_bin, "pip", "install", "--python", str(venv_python), "--reinstall"]
-    if offline:
-        reinstall_cmd.append("--offline")
-    reinstall_cmd.append(str(wheel_path))
-    _run_checked(reinstall_cmd, cwd=workdir)
-
-    _run_checked(
-        [uv_bin, "pip", "uninstall", "--python", str(venv_python), "zkml-emotion"],
-        cwd=workdir,
+    _check_proc(
+        subprocess.run(  # nosec B603, B607
+            ["uv", "pip", "uninstall", "--python", "../venv/bin/python", "zkml-emotion"],  # noqa: S607
+            cwd=workdir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
     )
-    probe = _run_checked(
-        [
-            str(venv_python),
-            "-c",
-            "import importlib.util; print(importlib.util.find_spec('zkml_emotion'))",
-        ],
-        cwd=workdir,
+    probe = _check_proc(
+        subprocess.run(  # nosec B603
+            [
+                "../venv/bin/python",
+                "-c",
+                "import importlib.util; print(importlib.util.find_spec('zkml_emotion'))",
+            ],
+            cwd=workdir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
     )
     if probe.stdout.strip() != "None":
         raise AssertionError(f"Package still importable after uninstall: {probe.stdout}")
@@ -253,37 +418,43 @@ def _verify_upgrade_and_uninstall(
 
 def verify_packaging(repo_root: Path, offline: bool) -> None:
     """Build wheel/sdist into temp dir and run clean-environment install/smoke/uninstall."""
-    uv_bin = _find_uv()
+    if not shutil.which("uv"):
+        raise RuntimeError("'uv' executable not found on PATH.")
     hf_home = _resolve_hf_home()
     with tempfile.TemporaryDirectory(prefix="zkml_pkg_verify_") as tmp_str:
         tmp_root = Path(tmp_str)
+        src_build = tmp_root / "src_build"
         dist_dir = tmp_root / "dist"
-        venv_dir = tmp_root / "venv"
         workdir = tmp_root / "workdir"
         workdir.mkdir(parents=True, exist_ok=True)
+        _stage_minimal_build_context(repo_root, src_build)
 
-        _run_checked([uv_bin, "build", "--no-sources", "--out-dir", str(dist_dir)], cwd=repo_root)
+        clean_env = _build_clean_env(hf_home, tmp_root, {"ZKML_PRIVACY_BACKEND": "plaintext"})
+        _check_proc(
+            subprocess.run(  # nosec B603, B607
+                ["uv", "build", "--no-sources", "--out-dir", "../dist"],  # noqa: S607
+                cwd=src_build,
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        )
         wheel_path = next(dist_dir.glob("*.whl"))
         sdist_path = next(dist_dir.glob("*.tar.gz"))
         inspect_wheel_archive(wheel_path)
         inspect_sdist_archive(sdist_path)
 
-        py_ver = (repo_root / ".python-version").read_text(encoding="utf-8").strip() or "3.14"
-        _run_checked([uv_bin, "venv", "--python", py_ver, str(venv_dir)], cwd=tmp_root)
-        venv_bin = venv_dir / ("Scripts" if os.name == "nt" else "bin")
-        venv_python = venv_bin / "python"
-
-        install_cmd = [uv_bin, "pip", "install", "--python", str(venv_python)]
-        if offline:
-            install_cmd.append("--offline")
-        install_cmd.append(str(wheel_path))
-        _run_checked(install_cmd, cwd=tmp_root)
-
-        base_env = _build_clean_env(hf_home, tmp_root, {"ZKML_PRIVACY_BACKEND": "plaintext"})
-        _verify_base_dir_and_cli(venv_bin, workdir, base_env)
+        py_ver_file = repo_root / ".python-version"
+        py_ver = (
+            py_ver_file.read_text(encoding="utf-8").strip() if py_ver_file.is_file() else "3.14"
+        )
+        _create_isolated_venv(py_ver, tmp_root, clean_env)
+        _install_wheel(tmp_root, clean_env, offline)
+        _verify_base_dir_and_cli(workdir, clean_env)
 
         if not offline or _has_cached_potion_model(hf_home):
-            _verify_real_backend_and_health(venv_bin, workdir, base_env)
+            _verify_real_backend_and_health(workdir, clean_env)
             iso_env = _build_clean_env(
                 hf_home,
                 tmp_root,
@@ -292,11 +463,12 @@ def verify_packaging(repo_root: Path, offline: bool) -> None:
                     "ZKML_RUNTIME_DIR": str(tmp_root / "isolated_rt"),
                 },
             )
-            _verify_real_backend_and_health(venv_bin, workdir, iso_env)
+            _verify_real_backend_and_health(workdir, iso_env)
         else:
-            _verify_offline_health_smoke(venv_bin, workdir, base_env)
+            _verify_offline_health_smoke(workdir, clean_env)
 
-        _verify_upgrade_and_uninstall(uv_bin, venv_python, wheel_path, workdir, offline)
+        _verify_reinstall_upgrade(workdir, clean_env, offline)
+        _verify_clean_uninstall(workdir, clean_env)
 
 
 def main(argv: list[str] | None = None) -> int:

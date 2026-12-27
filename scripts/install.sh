@@ -6,6 +6,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 MODE="runtime"
 PREFIX=""
+PREFIX_SET=0
 EXTRAS="fhe,zkp"
 WHEEL_PATH=""
 INIT_ENV=0
@@ -143,6 +144,7 @@ parse_args() {
       --prefix)
         [[ $# -ge 2 ]] || die "--prefix requires a value."
         PREFIX="$2"
+        PREFIX_SET=1
         shift 2
         ;;
       --extras)
@@ -194,7 +196,9 @@ parse_args() {
   esac
   validate_extras "$EXTRAS"
 
-  if [[ -z "$PREFIX" ]]; then
+  if [[ "$PREFIX_SET" -eq 1 ]]; then
+    [[ -n "${PREFIX//[[:space:]]/}" ]] || die "Refusing empty --prefix path."
+  else
     if [[ "$MODE" == "wheel" ]]; then
       PREFIX="${XDG_DATA_HOME:-$HOME/.local/share}/zkml-emotion/venv"
     else
@@ -248,6 +252,9 @@ install_project_mode() {
   build_uv_extra_args extra_args
 
   local sync_args=(sync --frozen --no-build)
+  if [[ "$UPDATE" -eq 1 ]]; then
+    sync_args+=(--reinstall)
+  fi
   if [[ "$MODE" == "runtime" ]]; then
     sync_args+=(--no-dev)
   else
@@ -375,8 +382,16 @@ uninstall_managed() {
       die "Refusing to purge non-runtime_artifacts directory: ${resolved_art}"
     fi
     if [[ -d "$resolved_art" ]]; then
-      log "Purging managed runtime_artifacts at ${resolved_art} (preserving .env)"
-      run_cmd rm -rf "$resolved_art"
+      log "Purging managed artifact subdirectories in ${resolved_art} (preserving .env)"
+      local subdir
+      for subdir in models fhe ezkl results plaintext mock_zk zkp cache .cache hf_cache; do
+        if [[ -d "${resolved_art}/${subdir}" ]]; then
+          run_cmd rm -rf "${resolved_art}/${subdir}"
+        fi
+      done
+      if [[ "$DRY_RUN" -eq 0 ]]; then
+        rmdir "$resolved_art" 2>/dev/null || true
+      fi
     fi
   fi
 }
