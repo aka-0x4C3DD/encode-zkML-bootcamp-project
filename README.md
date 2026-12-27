@@ -407,7 +407,7 @@ Verified across all 15 active GitHub checks (`quality-and-tests`, `Codecov LCOV 
 
 | Gate / Tool | Scope | Verified Result |
 | :--- | :--- | :--- |
-| `pytest` + `pytest-cov` | `tests/unit/` + `tests/integration/` (`branch = true`, `80%` floor) | **`86 passed`**, **`91.51%`** total line+branch coverage (`1963` stmts / `135` missed, `394` branches / `57` missed) |
+| `pytest` + `pytest-cov` | `tests/unit/` + `tests/integration/` (`branch = true`, `80%` floor) | **`91 passed`**, **`91.51%`** total line+branch coverage (`1963` stmts / `135` missed, `394` branches / `57` missed) |
 | Codecov (`branch/main`) | LCOV aggregation (`codecov.yml`, `80%` patch target) | Live Codecov badge (LCOV aggregation alongside `91.51%` raw `pytest-cov` line+branch baseline) |
 | `ruff` / `mypy` / `bandit` / `pip-audit` | `src/`, `tests/`, `scripts/`, `run_web_app.py` | `0` lint, type (`31` source files), SAST, or known dependency vulnerabilities |
 | `scripts/check-upstream-drift.sh` | `.python-version` (`3.14`), `Dockerfile`, `pyproject.toml`, `uv.lock` / `requirements.txt`, Actions SHA pins | Passing (`--offline` & `--online`) |
@@ -429,7 +429,7 @@ node --check src/zkml_emotion/web/static/js/app.js
 ```
 
 > [!NOTE]
-> `test_ezkl_backend_end_to_end_prove_verify_and_tamper_rejection` downloads `kzg.srs` and proves inside the `60s` per-job timeout; offline or slow networks may hit that timeout locally while GitHub CI (`ubuntu-latest`) runs the full 86-test suite.
+> `test_ezkl_backend_end_to_end_prove_verify_and_tamper_rejection` downloads `kzg.srs` and proves inside the `60s` per-job timeout; offline or slow networks may hit that timeout locally while GitHub CI (`ubuntu-latest`) runs the full 91-test suite.
 
 ## Packaging & Distribution
 

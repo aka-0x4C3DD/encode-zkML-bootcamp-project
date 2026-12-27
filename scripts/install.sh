@@ -37,17 +37,26 @@ cleanup_on_exit() {
   local exit_code=$?
   set +e
   if [[ "$DRY_RUN" -eq 0 && "$INSTALL_SUCCEEDED" -eq 0 && -n "$OWNED_PREFIX" ]]; then
-    if [[ -f "${OWNED_PREFIX}/pyvenv.cfg" ]]; then
-      if [[ ! -f "${OWNED_PREFIX}/.zkml-emotion-managed" ]]; then
-        log "Preserving ownership marker on incomplete virtualenv at ${OWNED_PREFIX}"
-        write_managed_marker "$OWNED_PREFIX" || true
+    if [[ "$PREFIX_EXISTED_BEFORE" -eq 0 ]]; then
+      if [[ -f "${OWNED_PREFIX}/pyvenv.cfg" ]]; then
+        if [[ ! -f "${OWNED_PREFIX}/.zkml-emotion-managed" ]]; then
+          log "Preserving ownership marker on incomplete virtualenv at ${OWNED_PREFIX}"
+          write_managed_marker "$OWNED_PREFIX" || true
+        fi
+      elif [[ -e "$OWNED_PREFIX" || -L "$OWNED_PREFIX" ]]; then
+        log "Removing incomplete installation directory ${OWNED_PREFIX}"
+        rm -rf -- "$OWNED_PREFIX" || true
       fi
-    elif [[ "$PREFIX_EXISTED_BEFORE" -eq 0 && ( -e "$OWNED_PREFIX" || -L "$OWNED_PREFIX" ) ]]; then
-      log "Cleaning up incomplete target created by failed install: ${OWNED_PREFIX}"
-      rm -rf "$OWNED_PREFIX" || true
-    elif [[ "$PREFIX_WAS_EMPTY_DIR" -eq 1 && -d "$OWNED_PREFIX" ]]; then
-      log "Cleaning up incomplete contents in ${OWNED_PREFIX}"
-      find "$OWNED_PREFIX" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+    elif [[ "$PREFIX_WAS_EMPTY_DIR" -eq 1 ]]; then
+      if [[ -f "${OWNED_PREFIX}/pyvenv.cfg" ]]; then
+        if [[ ! -f "${OWNED_PREFIX}/.zkml-emotion-managed" ]]; then
+          log "Preserving ownership marker on incomplete virtualenv at ${OWNED_PREFIX}"
+          write_managed_marker "$OWNED_PREFIX" || true
+        fi
+      elif [[ -d "$OWNED_PREFIX" && ! -L "$OWNED_PREFIX" ]]; then
+        log "Cleaning incomplete installation contents in ${OWNED_PREFIX}"
+        find "$OWNED_PREFIX" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true
+      fi
     fi
   fi
   cleanup_staging_dirs
@@ -297,7 +306,7 @@ begin_prefix_ownership() {
   INSTALL_SUCCEEDED=0
   if [[ -e "$target_prefix" || -L "$target_prefix" ]]; then
     PREFIX_EXISTED_BEFORE=1
-    if [[ -d "$target_prefix" && ! -f "$target_prefix/.zkml-emotion-managed" && -z "$(ls -A "$target_prefix" 2>/dev/null)" ]]; then
+    if [[ -d "$target_prefix" && ! -L "$target_prefix" && ! -f "$target_prefix/.zkml-emotion-managed" && -z "$(ls -A "$target_prefix" 2>/dev/null)" ]]; then
       PREFIX_WAS_EMPTY_DIR=1
     else
       PREFIX_WAS_EMPTY_DIR=0
