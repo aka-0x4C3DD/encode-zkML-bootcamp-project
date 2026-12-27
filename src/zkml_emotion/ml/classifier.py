@@ -133,7 +133,7 @@ def aggregate_predictions(
     labels: tuple[str, ...] = EMOTION_LABELS,
 ) -> AggregatePredictions:
     """Aggregate (N, 7) logits into deterministic emotion distributions without index bugs."""
-    if len(posts) == 0:
+    if not posts:
         return _empty_aggregate_predictions()
 
     probs = softmax(np.asarray(logits, dtype=np.float32))

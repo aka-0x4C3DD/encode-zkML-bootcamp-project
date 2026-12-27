@@ -1,3 +1,5 @@
+"""Unit and property tests for TenSEAL CKKS FHE security boundaries and math parity."""
+
 import ast
 import stat
 from pathlib import Path
@@ -6,10 +8,9 @@ import numpy as np
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.conftest import make_synthetic_head_spec
 
+from tests.conftest import make_linear_head_spec, make_synthetic_head_spec
 from zkml_emotion.domain.exceptions import PrivacyBackendError
-from zkml_emotion.domain.models import EMOTION_LABELS, ClassificationHeadSpec
 from zkml_emotion.ml.head import forward_head
 from zkml_emotion.privacy.fhe_tenseal import (
     FHEClientKeyring,
@@ -20,6 +21,7 @@ from zkml_emotion.privacy.framing import pack_frames, unpack_frames
 
 
 def test_src_contains_no_pickle_imports() -> None:
+    """Verify no module in src/zkml_emotion imports pickle."""
     src_root = Path(__file__).resolve().parents[2] / "src" / "zkml_emotion"
     for py_file in src_root.rglob("*.py"):
         tree = ast.parse(py_file.read_text(encoding="utf-8"))
@@ -31,6 +33,7 @@ def test_src_contains_no_pickle_imports() -> None:
 
 
 def test_evaluator_has_zero_decrypt_calls() -> None:
+    """Ensure FHEPublicEvaluator never references ``.decrypt`` anywhere in its class AST."""
     fhe_path = (
         Path(__file__).resolve().parents[2] / "src" / "zkml_emotion" / "privacy" / "fhe_tenseal.py"
     )
@@ -44,6 +47,7 @@ def test_evaluator_has_zero_decrypt_calls() -> None:
 
 
 def test_framing_rejects_malformed_or_pickle_payloads() -> None:
+    """Reject pickled streams, truncated payloads, and trailing bytes in ZKF1 framing."""
     blob = pack_frames([b"hello", b"world"])
     assert unpack_frames(blob) == [b"hello", b"world"]
 
@@ -56,6 +60,7 @@ def test_framing_rejects_malformed_or_pickle_payloads() -> None:
 
 
 def test_public_evaluator_rejects_private_ckks_context(tmp_path: Path) -> None:
+    """Refuse secret-key CKKS contexts supplied to the public evaluator."""
     spec = make_synthetic_head_spec(tmp_path)
     keyring = FHEClientKeyring.generate(spec.architecture)
     enc = keyring.encrypt_features(np.zeros((1, spec.input_dim), dtype=np.float32))
@@ -66,6 +71,7 @@ def test_public_evaluator_rejects_private_ckks_context(tmp_path: Path) -> None:
 
 
 def test_tenseal_backend_prepares_executes_and_fails_closed_on_tamper(tmp_path: Path) -> None:
+    """Prepare and execute TenSEAL FHE evaluation and fail closed on tampered contexts."""
     spec = make_synthetic_head_spec(tmp_path)
     backend = TenSEALFHEBackend()
     art_dir = tmp_path / "fhe_art"
@@ -106,25 +112,9 @@ def test_tenseal_backend_prepares_executes_and_fails_closed_on_tamper(tmp_path: 
 
 
 def test_tenseal_backend_invalidates_when_profile_or_linear_weights_change(tmp_path: Path) -> None:
-    rng = np.random.default_rng(seed=17)
-    lin_a = ClassificationHeadSpec(
-        architecture="linear",
-        input_dim=64,
-        output_dim=7,
-        labels=EMOTION_LABELS,
-        w1=rng.normal(0.0, 0.05, size=(7, 64)).astype(np.float32),
-        b1=np.zeros((7,), dtype=np.float32),
-        profile_name="distilroberta_hartmann",
-    )
-    lin_b = ClassificationHeadSpec(
-        architecture="linear",
-        input_dim=64,
-        output_dim=7,
-        labels=EMOTION_LABELS,
-        w1=rng.normal(0.0, 0.05, size=(7, 64)).astype(np.float32),
-        b1=np.zeros((7,), dtype=np.float32),
-        profile_name="twitter_roberta",
-    )
+    """Invalidate prepared FHE artifacts when classifier profile or linear weights change."""
+    lin_a = make_linear_head_spec("distilroberta_hartmann", seed=17)
+    lin_b = make_linear_head_spec("twitter_roberta", seed=18)
     art_dir = tmp_path / "fhe_lin"
     TenSEALFHEBackend(classifier_profile="distilroberta_hartmann").prepare(lin_a, art_dir)
 
@@ -148,6 +138,7 @@ _SHARED_PUB_BYTES = _SHARED_KEYRING.public_context_bytes()
     )
 )
 def test_property_fhe_poly_mlp_matches_plaintext(vec: list[float]) -> None:
+    """Verify CKKS polynomial MLP evaluation matches plaintext logits within tolerance."""
     arr = np.asarray([vec], dtype=np.float32)
     expected = forward_head(_SHARED_SPEC, arr)
     enc = _SHARED_KEYRING.encrypt_features(arr)
