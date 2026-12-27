@@ -6,3 +6,4 @@ Check every pull request for:
 2. No `pickle` imports or unpinned `from_pretrained()` calls without `revision=`.
 3. No unescaped HTML interpolation (`innerHTML` / jQuery `.append(...)` of template strings) in `src/zkml_emotion/web/static/js/app.js`.
 4. Single-worker Gunicorn alignment (`--workers 1`) while using the in-memory `JobRunner`, and >= 80% test coverage via `uv run pytest`.
+5. Every PR touching `README.md` or architectural documentation includes and maintains both a Mermaid architecture diagram (`flowchart`) and a Mermaid sequence diagram (`sequenceDiagram`) in `README.md` using valid GitHub Mermaid syntax (double-quoted node labels and `subgraph` titles whenever parentheses `()` or brackets `[]` appear, zero HTML tags in any node, subgraph, participant, note, or message label, and verified codebase symbols only).
