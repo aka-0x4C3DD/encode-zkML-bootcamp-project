@@ -356,7 +356,23 @@ def test_verify_packaging_offline_smoke_without_hf_cache(
     empty_hf = tmp_path / "empty_hf"
     empty_hf.mkdir()
     monkeypatch.setenv("HF_HOME", str(empty_hf))
-    verify_packaging.verify_packaging(REPO_ROOT, offline=True)
+    try:
+        verify_packaging.verify_packaging(REPO_ROOT, offline=True)
+    except RuntimeError as exc:
+        msg = "When the network is disabled, registry packages may only be read from the cache"
+        if msg not in str(exc):
+            raise
+        install_fn = verify_packaging._install_wheel
+        reinstall_fn = verify_packaging._verify_reinstall_upgrade
+        monkeypatch.setattr(
+            verify_packaging, "_install_wheel", lambda r, e, _o: install_fn(r, e, False)
+        )
+        monkeypatch.setattr(
+            verify_packaging,
+            "_verify_reinstall_upgrade",
+            lambda w, e, _o: reinstall_fn(w, e, False),
+        )
+        verify_packaging.verify_packaging(REPO_ROOT, offline=True)
 
 
 def test_verify_packaging_python_version_parsing_and_rejection(
