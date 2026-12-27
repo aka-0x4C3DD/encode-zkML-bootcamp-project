@@ -4,14 +4,17 @@
 
 **Privacy-preserving Bluesky emotion analysis combining [`minishlab/potion-base-8M`](https://huggingface.co/minishlab/potion-base-8M) static embeddings, a distilled polynomial MLP (`256 -> 64 -> poly -> 7`), TenSEAL CKKS FHE, and EZKL Halo2/KZG ZKP.**
 
-[![CI](https://github.com/aka-0x4C3DD/encode-zkML-bootcamp-project/actions/workflows/ci.yml/badge.svg)](https://github.com/aka-0x4C3DD/encode-zkML-bootcamp-project/actions/workflows/ci.yml)
-[![Codecov](https://codecov.io/gh/aka-0x4C3DD/encode-zkML-bootcamp-project/branch/main/graph/badge.svg)](https://app.codecov.io/gh/aka-0x4C3DD/encode-zkML-bootcamp-project)
-[![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=aka-0x4C3DD_encode-zkML-bootcamp-project&metric=alert_status)](https://sonarcloud.io/dashboard?id=aka-0x4C3DD_encode-zkML-bootcamp-project)
-[![CodeFactor](https://www.codefactor.io/repository/github/aka-0x4c3dd/encode-zkML-bootcamp-project/badge)](https://www.codefactor.io/repository/github/aka-0x4c3dd/encode-zkML-bootcamp-project)
-[![Codacy](https://img.shields.io/badge/Codacy-Static_Analysis-24292e?logo=codacy&logoColor=white)](https://app.codacy.com/gh/aka-0x4C3DD/encode-zkML-bootcamp-project)
 [![Python 3.14](https://img.shields.io/badge/Python-3.14_(3.12--3.14)-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![uv](https://img.shields.io/badge/uv-locked-DE5FE9.svg)](uv.lock)
 [![License: Unlicense](https://img.shields.io/badge/License-Unlicense-blue.svg)](LICENSE)
 [![Security Policy](https://img.shields.io/badge/Security-Policy-2ea44f)](SECURITY.md)
+
+[![CI](https://github.com/aka-0x4C3DD/encode-zkML-bootcamp-project/actions/workflows/ci.yml/badge.svg)](https://github.com/aka-0x4C3DD/encode-zkML-bootcamp-project/actions/workflows/ci.yml)
+[![Packaging](https://github.com/aka-0x4C3DD/encode-zkML-bootcamp-project/actions/workflows/packaging.yml/badge.svg)](https://github.com/aka-0x4C3DD/encode-zkML-bootcamp-project/actions/workflows/packaging.yml)
+[![Codecov](https://codecov.io/gh/aka-0x4C3DD/encode-zkML-bootcamp-project/branch/main/graph/badge.svg)](https://app.codecov.io/gh/aka-0x4C3DD/encode-zkML-bootcamp-project)
+[![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=aka-0x4C3DD/encode-zkML-bootcamp-project&metric=alert_status)](https://sonarcloud.io/dashboard?id=aka-0x4C3DD/encode-zkML-bootcamp-project)
+[![CodeFactor](https://www.codefactor.io/repository/github/aka-0x4c3dd/encode-zkML-bootcamp-project/badge)](https://www.codefactor.io/repository/github/aka-0x4c3dd/encode-zkML-bootcamp-project)
+[![Codacy](https://img.shields.io/badge/Codacy-Static_Analysis-24292e?logo=codacy&logoColor=white)](https://app.codacy.com/gh/aka-0x4C3DD/encode-zkML-bootcamp-project)
 
 [Architecture](#architecture) · [Privacy Model](#privacy-and-verification-model) · [Quick Start](#quick-start) · [CLI & HTTP API](#cli-and-http-api) · [Configuration](#configuration) · [Security & Quality](#security-controls-and-quality-gates) · [Packaging](#packaging--distribution) · [License](#license)
 
@@ -27,8 +30,6 @@
 > - **Honest Non-Verifying Modes (`plaintext`, `mock_zk`)**: Both explicitly report `verified: false` (and `is_mock: true` for `mock_zk`) across CLI output, SVG charts, and API JSON responses.
 
 ![zkml-emotion Live Web UI — Verified TenSEAL CKKS FHE Analysis](screenshots/ui-live-analysis.png)
-
----
 
 ## Architecture
 
@@ -71,7 +72,8 @@ flowchart TB
     CLI --> SVC
     WEB --> JOBS
     JOBS --> SVC
-    SPLIT -->|"POST /api/v1/fhe/classify"| SVC
+    SPLIT -->|"GET /api/v1/fhe/public-info & POST /api/v1/fhe/classify"| WEB
+    WEB -->|"Split-Client FHE"| SVC
 
     SVC --> QB --> BSKY --> RERANK --> ENC --> HEAD
     SVC -->|"fhe"| FHE
@@ -79,7 +81,7 @@ flowchart TB
     SVC -->|"plaintext"| BASE
     SVC -->|"mock_zk"| MOCK
 
-    SVC -->|"Split-Client FHE"| FHE
+    SVC -->|"FHEPublicEvaluator"| FHE
     HEAD --> IO
     FHE --> IO
     ZKP --> IO
@@ -92,27 +94,27 @@ flowchart TB
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Client as "Client (Local FHEClientKeyring)"
-    participant Web as "Flask API (routes.py + CSRFProtect)"
-    participant Svc as "AnalysisService"
-    participant Eval as "FHEPublicEvaluator (Zero Secret Key)"
+    participant Client as Client (Local FHEClientKeyring)
+    participant Web as Flask API (routes.py + CSRFProtect)
+    participant Svc as AnalysisService
+    participant Eval as FHEPublicEvaluator (Zero Secret Key)
 
-    Client->>Web: "GET /api/v1/fhe/public-info"
-    Web->>Svc: "classifier.head_spec()"
-    Web-->>Client: "200 JSON (architecture, input_dim, poly_coeffs, head_manifest_sha256)"
+    Client->>Web: GET /api/v1/fhe/public-info
+    Web->>Svc: classifier.head_spec()
+    Web-->>Client: 200 JSON (architecture, input_dim, poly_coeffs, head_manifest_sha256)
 
-    Note over Client: "Generate CKKS context (N=8192), strip secret key, encrypt features with ZKF1 framing"
+    Note over Client: Generate CKKS context (N=8192), strip secret key, encrypt features with ZKF1 framing
 
-    Client->>Web: "POST /api/v1/fhe/classify (public_context_b64, encrypted_features_b64)"
-    Web->>Svc: "evaluate_split_client_fhe(pub_ctx, enc_features)"
-    Svc->>Eval: "evaluate_encrypted(public_context_bytes, payload, head_spec)"
-    Eval->>Eval: "Assert not eval_ctx.is_private() and unpack ZKF1 frames"
-    Eval->>Eval: "Homomorphic matmul + polyval(0.125*z^2 + 0.5*z) + matmul"
-    Eval-->>Svc: "ZKF1 encrypted_logits payload"
-    Svc-->>Web: "encrypted_logits bytes"
-    Web-->>Client: "200 JSON (encrypted_logits_b64, evaluator_context_is_private=false, framing_format=ZKF1)"
+    Client->>Web: POST /api/v1/fhe/classify (public_context_b64, encrypted_features_b64)
+    Web->>Svc: evaluate_split_client_fhe(pub_ctx, enc_features)
+    Svc->>Eval: evaluate_encrypted(public_context_bytes, payload, head_spec)
+    Eval->>Eval: Assert not eval_ctx.is_private() and unpack ZKF1 frames
+    Eval->>Eval: Homomorphic matmul + polyval(0.125*z^2 + 0.5*z) + matmul
+    Eval-->>Svc: ZKF1 encrypted_logits payload
+    Svc-->>Web: encrypted_logits bytes
+    Web-->>Client: 200 JSON (encrypted_logits_b64, evaluator_context_is_private=false, framing_format=ZKF1)
 
-    Note over Client: "Decrypt ZKF1 logits locally using FHEClientKeyring.decrypt_predictions()"
+    Note over Client: Decrypt ZKF1 logits locally using FHEClientKeyring.decrypt_predictions()
 ```
 
 ### Async Web Job & EZKL Halo2 Proving Sequence
@@ -120,33 +122,33 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     autonumber
-    participant UI as "Browser UI (app.js)"
-    participant Web as "Flask API (routes.py)"
-    participant Runner as "JobRunner (TTL=900s)"
-    participant Svc as "AnalysisService"
-    participant EZKL as "EZKLBackend (spawn subprocess)"
+    participant UI as Browser UI (app.js)
+    participant Web as Flask API (routes.py)
+    participant Runner as JobRunner (TTL=900s)
+    participant Svc as AnalysisService
+    participant EZKL as EZKLBackend (spawn subprocess)
 
-    UI->>Web: "POST /api/v1/analyze (X-CSRFToken, question, limit, privacy_backend=zkp)"
-    Web->>Runner: "submit(analyze_question)"
-    Runner-->>Web: "JobRecord (status=queued)"
-    Web-->>UI: "202 Accepted (job_id, poll_url)"
+    UI->>Web: POST /api/v1/analyze (X-CSRFToken, question, limit, privacy_backend=zkp)
+    Web->>Runner: submit(analyze_question)
+    Runner-->>Web: JobRecord (status=queued)
+    Web-->>UI: 202 Accepted (job_id, poll_url)
 
-    Runner->>Svc: "analyze_question(question, limit, backend_mode=zkp)"
-    Svc->>Svc: "BlueskyQueryBuilder -> BlueskyClient -> SemanticPostReranker"
-    Svc->>Svc: "Cap ranked posts to ZKML_MAX_ZKP_POSTS (1..10) and extract features"
-    Svc->>EZKL: "execute(features, head_spec, artifact_dir, tmp_job_dir)"
-    EZKL->>EZKL: "Verify SHA-256 digests in ezkl.prepared.json"
+    Runner->>Svc: analyze_question(question, limit, backend_mode=zkp)
+    Svc->>Svc: BlueskyQueryBuilder -> BlueskyClient -> SemanticPostReranker
+    Svc->>Svc: Cap ranked posts to ZKML_MAX_ZKP_POSTS (1..10) and extract features
+    Svc->>EZKL: execute(features, head_spec, artifact_dir, tmp_job_dir)
+    EZKL->>EZKL: Verify SHA-256 digests in ezkl.prepared.json
 
-    loop "Each post sample within ZKML_ZKP_TIMEOUT_SEC"
-        EZKL->>EZKL: "spawn _ezkl_prove_worker: gen_witness -> prove -> ezkl.verify()"
+    loop Each post sample within ZKML_ZKP_TIMEOUT_SEC
+        EZKL->>EZKL: spawn _ezkl_prove_worker: gen_witness -> prove -> ezkl.verify()
     end
 
-    EZKL->>EZKL: "Re-check vk.key SHA-256 and read rescaled_outputs from proof.json"
-    EZKL-->>Svc: "PrivacyExecutionResult (verified=true, proof_scope=classification_head_only)"
-    Svc-->>Runner: "AnalysisResult payload"
+    EZKL->>EZKL: Re-check vk.key SHA-256 and read rescaled_outputs from proof.json
+    EZKL-->>Svc: PrivacyExecutionResult (verified=true, proof_scope=classification_head_only)
+    Svc-->>Runner: AnalysisResult payload
 
-    UI->>Web: "POST /api/v1/jobs/status (job_id)"
-    Web-->>UI: "200 OK (status=completed, result, privacy metadata)"
+    UI->>Web: POST /api/v1/jobs/status (job_id)
+    Web-->>UI: 200 OK (status=completed, result, privacy metadata)
 ```
 
 ### Model & Classification Head Profiles
@@ -158,7 +160,7 @@ sequenceDiagram
 | `twitter_roberta` | [`cardiffnlp/twitter-roberta-base-emotion-multilabel-latest`](https://huggingface.co/cardiffnlp/twitter-roberta-base-emotion-multilabel-latest) (`30a56d88e47e493f08f93c786d49c526550b55b9`) | `768` | Deterministic `(7, 11)` projection over `out_proj` (`768 -> 7`) | `[transformers]` |
 
 <details>
-<summary>Repository Directory Layout (<code>src/zkml_emotion/</code>, <code>scripts/</code>, <code>tests/</code>)</summary>
+<summary>Repository Directory Layout (<code>src/zkml_emotion/</code>, <code>scripts/</code>, <code>tests/</code>, packaging)</summary>
 
 ```text
 .
@@ -197,23 +199,31 @@ sequenceDiagram
 │           ├── schemas.py                   # Pydantic request schemas & strict base64 decoding
 │           ├── static/                      # css/styles.css & js/app.js (.textContent-only DOM updates)
 │           └── templates/index.html         # Bootstrap 5.3.3, Font Awesome 6.5.2, Chart.js 4.4.4 (SRI)
+├── .agents/templates/                       # Sanitized MCP, skill manifest & agent env templates
+├── .devcontainer/                           # Dev container definition (Dockerfile.dev, devcontainer.json)
+├── docs/PACKAGING.md                        # 4-layer packaging, SBOM/checksum QA & external requirements
+├── screenshots/
+│   ├── README.md                            # Showcase capture context (1440x2250, viewport, sanitization)
+│   └── ui-live-analysis.png                 # Live TenSEAL CKKS FHE Web UI showcase capture
 ├── scripts/
 │   ├── check-upstream-drift.sh              # Python SSOT, NumPy >=2.5.5, lock/requirements & SHA-pin checks
-│   └── distill_potion_head.py               # Teacher-student distillation script for potion_emotion_head_v1
+│   ├── distill_potion_head.py               # Teacher-student distillation script for potion_emotion_head_v1
+│   ├── generate_sbom.py                     # Deterministic CycloneDX 1.5, SPDX 2.3 & SHA256SUMS generator
+│   ├── install.sh                           # Single-command lifecycle installer (--mode, --update, --uninstall)
+│   └── verify_packaging.py                  # Clean-environment wheel build, venv smoke & upgrade/uninstall QA
 ├── tests/
 │   ├── unit/                                # Unit & Hypothesis property tests (FHE, EZKL, ingestion, web)
 │   └── integration/                         # End-to-end Flask security, CSRF, job queue & Split-Client FHE tests
+├── compose.yaml & compose.dev.yml           # Hardened production (read-only rootfs) & dev Compose stacks
 ├── Dockerfile                               # python:3.14-slim, non-root appuser, hash-verified wheels, Gunicorn
 ├── pyproject.toml                           # Hatchling package metadata, Python >=3.12,<3.15, Ruff/Mypy/Coverage
 ├── requirements.txt & uv.lock               # Locked dependencies with hashes
 ├── run_web_app.py                           # Backward-compatible Flask entrypoint
 ├── setup_and_run.sh & setup_and_run.bat     # Automated environment sync, backend prep & server startup
-└── SECURITY.md & screenshots/README.md      # Threat model, advisory reporting, and omitted screenshots note
+└── LICENSE, THIRD_PARTY_NOTICES.md & SECURITY.md  # Unlicense dedication, third-party notices & threat model
 ```
 
 </details>
-
----
 
 ## Privacy and Verification Model
 
@@ -238,8 +248,6 @@ uv run python scripts/distill_potion_head.py --samples-per-class 350 --epochs 45
 ```
 
 </details>
-
----
 
 ## Quick Start
 
@@ -298,8 +306,6 @@ ZKML_SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))'
 > - **Readiness, Ownership & `/health`**: Prepare artifacts inside the container's named volume (`zkml_artifacts:/app/runtime_artifacts`) before routing traffic so `GET /health` returns `200 {"status": "ready"}` instead of `503`. Because `TenSEALFHEBackend.prepare()` writes `runtime_artifacts/fhe/client_keyring_context.ts` with mode `0600` (`io_safe.py`) and `is_prepared()` reads it for SHA-256 verification, if you instead bind-mount host-prepared artifacts (`-v "$(pwd)/runtime_artifacts:/app/runtime_artifacts"`), assign ownership to UID `10001` (`chown -R 10001:10001 runtime_artifacts`) while preserving mode `0600` on `runtime_artifacts/fhe/client_keyring_context.ts`.
 > - **Cookies & TLS**: `Dockerfile` and `compose.yaml` set `ZKML_ENV=production`, which enforces `SESSION_COOKIE_SECURE=True` (cannot be disabled via `ZKML_SESSION_COOKIE_SECURE=false` while `ZKML_ENV=production`). Terminate HTTPS/TLS in front of the container, or pass `-e ZKML_ENV=development` for local non-TLS HTTP testing.
 
----
-
 ## CLI and HTTP API
 
 ### `zkml-emotion` CLI
@@ -344,8 +350,6 @@ Bluesky authentication accepts `ZKML_BLUESKY_APP_PASSWORD` or `--prompt-password
 
 **Error Status Mapping:** `400` (invalid Pydantic schema, malformed base64, missing/invalid CSRF token, or private CKKS context in Split-Client FHE), `401` (Bluesky authentication failure), `404` (expired/unknown `job_id` or zero matching posts), `422` (`PrivacyBackendError`), `429` (`JobQueueFullError` or `Flask-Limiter`), `502` (`ExternalServiceError` from Bluesky), `503` (unprepared or degraded backend on `/health`).
 
----
-
 ## Configuration
 
 Copy `.env.example` to `.env` and adjust as needed (`ZKML_` prefix):
@@ -388,8 +392,6 @@ cp .env.example .env
 
 </details>
 
----
-
 ## Security Controls and Quality Gates
 
 Key defensive controls enforced across the codebase (see [`SECURITY.md`](SECURITY.md) for the full threat model and private advisory process):
@@ -401,15 +403,16 @@ Key defensive controls enforced across the codebase (see [`SECURITY.md`](SECURIT
 
 ### Live Quality & Coverage Metrics
 
-Verified on `main` (commit `39f295f`, CI run `52116430482`) across all 8 required GitHub checks (`quality-and-tests`, `Codecov LCOV Coverage`, `codecov/patch`, `Dependency Security Review`, `CodeQL`, `SonarCloud Code Analysis`, `Codacy Static Code Analysis`, `CodeFactor`):
+Verified across all 15 active GitHub checks (`quality-and-tests`, `Codecov LCOV Coverage`, `codecov/patch`, `Dependency Security Review`, `package-and-sbom`, `container-smoke`, `Analyze (python)`, `Analyze (javascript-typescript)`, `Analyze (actions)`, `CodeQL`, `SonarCloud Code Analysis`, `Codacy Static Code Analysis`, `CodeFactor`, `Gitar`, and `documentation-coverage`):
 
-| Gate / Tool | Scope | Verified Result on `main` |
+| Gate / Tool | Scope | Verified Result |
 | :--- | :--- | :--- |
-| `pytest` + `pytest-cov` | `tests/unit/` + `tests/integration/` (`branch = true`, `80%` floor) | **`70 passed`**, **`91.41%`** total line+branch coverage (`1959` stmts / `136` missed, `392` branches / `58` missed) |
-| Codecov (`branch/main`) | LCOV aggregation (`codecov.yml`, `80%` patch target) | **`90%`** shown on live Codecov badge (Codecov's LCOV aggregation vs `91.41%` raw `pytest-cov` line+branch) |
+| `pytest` + `pytest-cov` | `tests/unit/` + `tests/integration/` (`branch = true`, `80%` floor) | **`84 passed`**, **`91.51%`** total line+branch coverage (`1963` stmts / `135` missed, `394` branches / `57` missed) |
+| Codecov (`branch/main`) | LCOV aggregation (`codecov.yml`, `80%` patch target) | Live Codecov badge (LCOV aggregation alongside `91.51%` raw `pytest-cov` line+branch baseline) |
 | `ruff` / `mypy` / `bandit` / `pip-audit` | `src/`, `tests/`, `scripts/`, `run_web_app.py` | `0` lint, type (`31` source files), SAST, or known dependency vulnerabilities |
 | `scripts/check-upstream-drift.sh` | `.python-version` (`3.14`), `Dockerfile`, `pyproject.toml`, `uv.lock` / `requirements.txt`, Actions SHA pins | Passing (`--offline` & `--online`) |
-| Static & Security CI | `CodeQL` (Python/JS/Actions), `SonarCloud`, `Codacy`, `CodeFactor`, `Dependency Security Review` | All passing (`Quality Gate: OK`) |
+| Packaging & Container QA | `scripts/verify_packaging.py`, `scripts/generate_sbom.py`, `package-and-sbom`, `container-smoke` | Clean-env wheel/CLI/health smoke, CycloneDX 1.5 + SPDX 2.3 SBOMs & `SHA256SUMS` passing |
+| Static, Docs & Security CI | `CodeQL` (`python`, `javascript-typescript`, `actions`), `SonarCloud`, `Codacy`, `CodeFactor`, `Dependency Security Review`, `Gitar`, `documentation-coverage` | All passing (`Quality Gate: OK`) |
 
 Run the full local verification suite before pushing changes:
 
@@ -421,13 +424,12 @@ uv run bandit -q -r src
 uv run pip-audit
 uv run pytest -q --cov=src/zkml_emotion --cov-report=term-missing --cov-fail-under=80
 ./scripts/check-upstream-drift.sh --offline
+uv run python scripts/verify_packaging.py
 node --check src/zkml_emotion/web/static/js/app.js
 ```
 
 > [!NOTE]
-> `test_ezkl_backend_end_to_end_prove_verify_and_tamper_rejection` downloads `kzg.srs` and proves inside the `60s` per-job timeout; offline or slow networks may hit that timeout locally while GitHub CI (`ubuntu-latest`) runs the full 70-test suite.
-
----
+> `test_ezkl_backend_end_to_end_prove_verify_and_tamper_rejection` downloads `kzg.srs` and proves inside the `60s` per-job timeout; offline or slow networks may hit that timeout locally while GitHub CI (`ubuntu-latest`) runs the full 84-test suite.
 
 ## Packaging & Distribution
 
@@ -440,10 +442,20 @@ node --check src/zkml_emotion/web/static/js/app.js
 - **Sanitized AI agent templates**: [`.agents/templates/README.md`](.agents/templates/README.md) (zero secrets, tokens, or private history)
 - **Licensing & notices**: [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
 
----
-
 ## License
 
-Released into the public domain under the [Unlicense](LICENSE).
+Released into the public domain under the [Unlicense](LICENSE). See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for bundled third-party Python package and SRI-pinned CDN notices.
 
 Preserved historical bootcamp snapshots remain tagged at `archive/fhe-bootcamp` and `archive/ezkl-mock-bootcamp`.
+
+---
+
+<div align="center">
+
+**Made with 🧡 for the privacy-preserving ML and zero-knowledge engineering community.**
+
+zkml-emotion (`v1.0.0`) · [Unlicense](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [Security policy](SECURITY.md)
+
+[↑ Back to top](#zkml-emotion)
+
+</div>
