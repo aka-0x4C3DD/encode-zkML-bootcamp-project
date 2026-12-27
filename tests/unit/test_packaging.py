@@ -459,3 +459,218 @@ def test_install_sh_refuses_nonempty_unmanaged_directory(tmp_path: Path) -> None
     assert dangling_proc.returncode != 0
     assert "Refusing to overwrite unmanaged existing" in dangling_proc.stderr
     assert not (tmp_path / "missing_target").exists()
+
+
+def _install_fake_uv(tmp_path: Path) -> tuple[Path, dict[str, str]]:
+    """Create a controllable mock uv binary and environment for install.sh failure tests."""
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir(exist_ok=True)
+    state_dir = tmp_path / "fake_uv_state"
+    state_dir.mkdir(exist_ok=True)
+    uv_script = fake_bin / "uv"
+    uv_script.write_text(
+        "\n".join(
+            [
+                "#!/usr/bin/env bash",
+                "set -euo pipefail",
+                'sub="${1:-}"',
+                "shift || true",
+                'case "$sub" in',
+                "  sync)",
+                '    if [[ -f "${FAKE_UV_STATE}/partial_dir_only" ]]; then',
+                '      mkdir -p "${UV_PROJECT_ENVIRONMENT}"',
+                '      touch "${UV_PROJECT_ENVIRONMENT}/partial.tmp"',
+                "      exit 1",
+                "    fi",
+                '    mkdir -p "${UV_PROJECT_ENVIRONMENT}/bin"',
+                '    printf "home = /usr/bin\\n" > "${UV_PROJECT_ENVIRONMENT}/pyvenv.cfg"',
+                '    if [[ -f "${FAKE_UV_STATE}/fail_sync" ]]; then',
+                "      exit 1",
+                "    fi",
+                "    ;;",
+                "  venv)",
+                '    target="${@: -1}"',
+                '    mkdir -p "${target}/bin"',
+                '    printf "home = /usr/bin\\n" > "${target}/pyvenv.cfg"',
+                '    touch "${target}/bin/python"',
+                "    ;;",
+                "  pip)",
+                '    if [[ -f "${FAKE_UV_STATE}/fail_pip" ]]; then',
+                "      exit 1",
+                "    fi",
+                "    ;;",
+                "  *)",
+                "    exit 2",
+                "    ;;",
+                "esac",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    uv_script.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+        "FAKE_UV_STATE": str(state_dir),
+    }
+    return state_dir, env
+
+
+def test_install_sh_preserves_ownership_after_failed_project_sync(tmp_path: Path) -> None:
+    """Keep ownership or clean partial dirs when uv sync fails mid-install."""
+    _stage_install_fixture(tmp_path)
+    state_dir, env = _install_fake_uv(tmp_path)
+
+    (state_dir / "fail_sync").write_text("1", encoding="utf-8")
+    failed = subprocess.run(  # nosec B603, B607
+        ["bash", "scripts/install.sh", "--mode", "runtime", "--prefix", "./rt_env"],  # noqa: S607
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert failed.returncode != 0
+    rt_env = tmp_path / "rt_env"
+    assert (rt_env / "pyvenv.cfg").is_file()
+    assert (rt_env / ".zkml-emotion-managed").is_file()
+
+    (state_dir / "fail_sync").unlink()
+    updated = subprocess.run(  # nosec B603, B607
+        [  # noqa: S607
+            "bash",
+            "scripts/install.sh",
+            "--mode",
+            "runtime",
+            "--update",
+            "--prefix",
+            "./rt_env",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert updated.returncode == 0, updated.stderr
+
+    uninstalled = subprocess.run(  # nosec B603, B607
+        ["bash", "scripts/install.sh", "--uninstall", "--prefix", "./rt_env"],  # noqa: S607
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert uninstalled.returncode == 0, uninstalled.stderr
+    assert not rt_env.exists()
+
+    (state_dir / "partial_dir_only").write_text("1", encoding="utf-8")
+    partial_fail = subprocess.run(  # nosec B603, B607
+        ["bash", "scripts/install.sh", "--mode", "dev", "--prefix", "./broken_env"],  # noqa: S607
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert partial_fail.returncode != 0
+    assert not (tmp_path / "broken_env").exists()
+
+    (state_dir / "partial_dir_only").unlink()
+    retry_ok = subprocess.run(  # nosec B603, B607
+        ["bash", "scripts/install.sh", "--mode", "dev", "--prefix", "./broken_env"],  # noqa: S607
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert retry_ok.returncode == 0, retry_ok.stderr
+    assert (tmp_path / "broken_env" / ".zkml-emotion-managed").is_file()
+
+    unmanaged = tmp_path / "preexisting_unmanaged"
+    unmanaged.mkdir()
+    (unmanaged / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    refused = subprocess.run(  # nosec B603, B607
+        [  # noqa: S607
+            "bash",
+            "scripts/install.sh",
+            "--mode",
+            "runtime",
+            "--prefix",
+            "./preexisting_unmanaged",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert refused.returncode != 0
+    assert "Refusing to overwrite unmanaged existing" in refused.stderr
+    assert not (unmanaged / ".zkml-emotion-managed").exists()
+
+
+def test_install_sh_preserves_ownership_after_failed_wheel_install(tmp_path: Path) -> None:
+    """Write managed marker before wheel pip install so --update and --uninstall recover."""
+    _stage_install_fixture(tmp_path)
+    state_dir, env = _install_fake_uv(tmp_path)
+    wheel_path = tmp_path / "zkml_emotion-1.0.0-py3-none-any.whl"
+    wheel_path.write_bytes(b"wheel")
+
+    (state_dir / "fail_pip").write_text("1", encoding="utf-8")
+    failed = subprocess.run(  # nosec B603, B607
+        [  # noqa: S607
+            "bash",
+            "scripts/install.sh",
+            "--mode",
+            "wheel",
+            "--wheel",
+            "./zkml_emotion-1.0.0-py3-none-any.whl",
+            "--prefix",
+            "./whl_env",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert failed.returncode != 0
+    whl_env = tmp_path / "whl_env"
+    assert (whl_env / "pyvenv.cfg").is_file()
+    assert (whl_env / ".zkml-emotion-managed").is_file()
+
+    (state_dir / "fail_pip").unlink()
+    updated = subprocess.run(  # nosec B603, B607
+        [  # noqa: S607
+            "bash",
+            "scripts/install.sh",
+            "--mode",
+            "wheel",
+            "--wheel",
+            "./zkml_emotion-1.0.0-py3-none-any.whl",
+            "--update",
+            "--prefix",
+            "./whl_env",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert updated.returncode == 0, updated.stderr
+
+    uninstalled = subprocess.run(  # nosec B603, B607
+        ["bash", "scripts/install.sh", "--uninstall", "--prefix", "./whl_env"],  # noqa: S607
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert uninstalled.returncode == 0, uninstalled.stderr
+    assert not whl_env.exists()

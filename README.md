@@ -12,7 +12,7 @@
 [![CI](https://github.com/aka-0x4C3DD/encode-zkML-bootcamp-project/actions/workflows/ci.yml/badge.svg)](https://github.com/aka-0x4C3DD/encode-zkML-bootcamp-project/actions/workflows/ci.yml)
 [![Packaging](https://github.com/aka-0x4C3DD/encode-zkML-bootcamp-project/actions/workflows/packaging.yml/badge.svg)](https://github.com/aka-0x4C3DD/encode-zkML-bootcamp-project/actions/workflows/packaging.yml)
 [![Codecov](https://codecov.io/gh/aka-0x4C3DD/encode-zkML-bootcamp-project/branch/main/graph/badge.svg)](https://app.codecov.io/gh/aka-0x4C3DD/encode-zkML-bootcamp-project)
-[![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=aka-0x4C3DD/encode-zkML-bootcamp-project&metric=alert_status)](https://sonarcloud.io/dashboard?id=aka-0x4C3DD/encode-zkML-bootcamp-project)
+[![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=aka-0x4C3DD_encode-zkML-bootcamp-project&metric=alert_status)](https://sonarcloud.io/dashboard?id=aka-0x4C3DD_encode-zkML-bootcamp-project)
 [![CodeFactor](https://www.codefactor.io/repository/github/aka-0x4c3dd/encode-zkML-bootcamp-project/badge)](https://www.codefactor.io/repository/github/aka-0x4c3dd/encode-zkML-bootcamp-project)
 [![Codacy](https://img.shields.io/badge/Codacy-Static_Analysis-24292e?logo=codacy&logoColor=white)](https://app.codacy.com/gh/aka-0x4C3DD/encode-zkML-bootcamp-project)
 
@@ -215,7 +215,7 @@ sequenceDiagram
 │   ├── unit/                                # Unit & Hypothesis property tests (FHE, EZKL, ingestion, web)
 │   └── integration/                         # End-to-end Flask security, CSRF, job queue & Split-Client FHE tests
 ├── compose.yaml & compose.dev.yml           # Hardened production (read-only rootfs) & dev Compose stacks
-├── Dockerfile                               # python:3.14-slim, non-root appuser, hash-verified wheels, Gunicorn
+├── Dockerfile                               # Digest-pinned multi-stage python:3.14-slim, non-root UID 10001, hash-verified wheels, Gunicorn
 ├── pyproject.toml                           # Hatchling package metadata, Python >=3.12,<3.15, Ruff/Mypy/Coverage
 ├── requirements.txt & uv.lock               # Locked dependencies with hashes
 ├── run_web_app.py                           # Backward-compatible Flask entrypoint
@@ -407,7 +407,7 @@ Verified across all 15 active GitHub checks (`quality-and-tests`, `Codecov LCOV 
 
 | Gate / Tool | Scope | Verified Result |
 | :--- | :--- | :--- |
-| `pytest` + `pytest-cov` | `tests/unit/` + `tests/integration/` (`branch = true`, `80%` floor) | **`84 passed`**, **`91.51%`** total line+branch coverage (`1963` stmts / `135` missed, `394` branches / `57` missed) |
+| `pytest` + `pytest-cov` | `tests/unit/` + `tests/integration/` (`branch = true`, `80%` floor) | **`86 passed`**, **`91.51%`** total line+branch coverage (`1963` stmts / `135` missed, `394` branches / `57` missed) |
 | Codecov (`branch/main`) | LCOV aggregation (`codecov.yml`, `80%` patch target) | Live Codecov badge (LCOV aggregation alongside `91.51%` raw `pytest-cov` line+branch baseline) |
 | `ruff` / `mypy` / `bandit` / `pip-audit` | `src/`, `tests/`, `scripts/`, `run_web_app.py` | `0` lint, type (`31` source files), SAST, or known dependency vulnerabilities |
 | `scripts/check-upstream-drift.sh` | `.python-version` (`3.14`), `Dockerfile`, `pyproject.toml`, `uv.lock` / `requirements.txt`, Actions SHA pins | Passing (`--offline` & `--online`) |
@@ -429,7 +429,7 @@ node --check src/zkml_emotion/web/static/js/app.js
 ```
 
 > [!NOTE]
-> `test_ezkl_backend_end_to_end_prove_verify_and_tamper_rejection` downloads `kzg.srs` and proves inside the `60s` per-job timeout; offline or slow networks may hit that timeout locally while GitHub CI (`ubuntu-latest`) runs the full 84-test suite.
+> `test_ezkl_backend_end_to_end_prove_verify_and_tamper_rejection` downloads `kzg.srs` and proves inside the `60s` per-job timeout; offline or slow networks may hit that timeout locally while GitHub CI (`ubuntu-latest`) runs the full 86-test suite.
 
 ## Packaging & Distribution
 

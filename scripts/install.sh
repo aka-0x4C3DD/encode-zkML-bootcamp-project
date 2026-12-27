@@ -14,6 +14,10 @@ UPDATE=0
 UNINSTALL=0
 PURGE_ARTIFACTS=0
 DRY_RUN=0
+OWNED_PREFIX=""
+PREFIX_EXISTED_BEFORE=0
+PREFIX_WAS_EMPTY_DIR=0
+INSTALL_SUCCEEDED=0
 CLEANUP_DIRS=()
 EXTRA_ARGS=()
 
@@ -29,7 +33,30 @@ cleanup_staging_dirs() {
   done
 }
 
-trap cleanup_staging_dirs EXIT
+cleanup_on_exit() {
+  local exit_code=$?
+  set +e
+  if [[ "$DRY_RUN" -eq 0 && "$INSTALL_SUCCEEDED" -eq 0 && -n "$OWNED_PREFIX" ]]; then
+    if [[ -f "${OWNED_PREFIX}/pyvenv.cfg" ]]; then
+      if [[ ! -f "${OWNED_PREFIX}/.zkml-emotion-managed" ]]; then
+        log "Preserving ownership marker on incomplete virtualenv at ${OWNED_PREFIX}"
+        write_managed_marker "$OWNED_PREFIX" || true
+      fi
+    elif [[ "$PREFIX_EXISTED_BEFORE" -eq 0 && ( -e "$OWNED_PREFIX" || -L "$OWNED_PREFIX" ) ]]; then
+      log "Cleaning up incomplete target created by failed install: ${OWNED_PREFIX}"
+      rm -rf "$OWNED_PREFIX" || true
+    elif [[ "$PREFIX_WAS_EMPTY_DIR" -eq 1 && -d "$OWNED_PREFIX" ]]; then
+      log "Cleaning up incomplete contents in ${OWNED_PREFIX}"
+      find "$OWNED_PREFIX" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+    fi
+  fi
+  cleanup_staging_dirs
+  exit "$exit_code"
+}
+
+trap cleanup_on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 usage() {
   cat <<'EOF'
@@ -261,6 +288,26 @@ assert_not_unmanaged_venv() {
   fi
 }
 
+begin_prefix_ownership() {
+  local target_prefix="$1"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    return 0
+  fi
+  OWNED_PREFIX="$target_prefix"
+  INSTALL_SUCCEEDED=0
+  if [[ -e "$target_prefix" || -L "$target_prefix" ]]; then
+    PREFIX_EXISTED_BEFORE=1
+    if [[ -d "$target_prefix" && ! -f "$target_prefix/.zkml-emotion-managed" && -z "$(ls -A "$target_prefix" 2>/dev/null)" ]]; then
+      PREFIX_WAS_EMPTY_DIR=1
+    else
+      PREFIX_WAS_EMPTY_DIR=0
+    fi
+  else
+    PREFIX_EXISTED_BEFORE=0
+    PREFIX_WAS_EMPTY_DIR=0
+  fi
+}
+
 install_project_mode() {
   require_uv
   local raw_prefix="$PREFIX"
@@ -284,6 +331,7 @@ install_project_mode() {
   fi
 
   log "Installing mode=${MODE} extras=${EXTRAS} into ${PREFIX}"
+  begin_prefix_ownership "$PREFIX"
   if [[ "$DRY_RUN" -eq 1 ]]; then
     printf '[dry-run] UV_PROJECT_ENVIRONMENT=%q uv' "$PREFIX"
     printf ' %q' "${sync_args[@]}"
@@ -295,6 +343,7 @@ install_project_mode() {
     )
   fi
   write_managed_marker "$PREFIX"
+  INSTALL_SUCCEEDED=1
 }
 
 resolve_wheel_target() {
@@ -358,6 +407,7 @@ install_wheel_mode() {
   fi
 
   log "Installing wheel (${pkg_spec}) into ${PREFIX}"
+  begin_prefix_ownership "$PREFIX"
   if command -v uv >/dev/null 2>&1; then
     local py_ver="3.14"
     if [[ -f "$REPO_ROOT/.python-version" ]]; then
@@ -365,6 +415,9 @@ install_wheel_mode() {
     fi
     if [[ ! -f "$PREFIX/pyvenv.cfg" ]]; then
       run_cmd uv venv --python "$py_ver" "$PREFIX"
+    fi
+    if [[ "$DRY_RUN" -eq 0 && ! -f "$PREFIX/.zkml-emotion-managed" ]]; then
+      write_managed_marker "$PREFIX"
     fi
     local pip_args=(pip install --python "$PREFIX/bin/python")
     if [[ "$UPDATE" -eq 1 ]]; then
@@ -377,6 +430,9 @@ install_wheel_mode() {
     if [[ ! -f "$PREFIX/pyvenv.cfg" ]]; then
       run_cmd python3 -m venv "$PREFIX"
     fi
+    if [[ "$DRY_RUN" -eq 0 && ! -f "$PREFIX/.zkml-emotion-managed" ]]; then
+      write_managed_marker "$PREFIX"
+    fi
     local py_pip_args=("$PREFIX/bin/python" -m pip install)
     if [[ "$UPDATE" -eq 1 ]]; then
       py_pip_args+=(--force-reinstall)
@@ -385,6 +441,7 @@ install_wheel_mode() {
     run_cmd "${py_pip_args[@]}"
   fi
   write_managed_marker "$PREFIX"
+  INSTALL_SUCCEEDED=1
 }
 
 uninstall_managed() {
