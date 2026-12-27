@@ -268,13 +268,19 @@ On Windows, run `setup_and_run.bat` (installs `[fhe,zkp]` and launches `run_web_
 
 ### Option C: Docker (`python:3.14-slim`)
 
+`Dockerfile` installs `requirements.txt` with `PYTHONPATH=/app/src` (without `pip install .`, so inside the container invoke `python -m zkml_emotion.cli` rather than `zkml-emotion`) and runs as non-root `appuser` (`uid=10001`, `gid=10001`).
+
 ```bash
 docker build -t zkml-emotion .
 
-# Production mode requires ZKML_SECRET_KEY (>= 32 chars) and TLS termination (Secure cookies)
+# 1. Prepare artifacts inside a named volume as UID 10001 (appuser)
+docker run --rm -v zkml_artifacts:/app/runtime_artifacts zkml-emotion \
+  sh -c "python -m zkml_emotion.cli export-model && python -m zkml_emotion.cli prepare-backend"
+
+# 2. Run the server (ZKML_ENV=production requires ZKML_SECRET_KEY >= 32 chars and TLS termination)
 docker run --rm -p 5000:5000 \
   -e ZKML_SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')" \
-  -v "$(pwd)/runtime_artifacts:/app/runtime_artifacts" \
+  -v zkml_artifacts:/app/runtime_artifacts \
   zkml-emotion
 ```
 
@@ -282,7 +288,7 @@ docker run --rm -p 5000:5000 \
 > **Production & Docker Operational Constraints**
 >
 > - **Single-worker Gunicorn**: `Dockerfile` and `setup_and_run.sh` run `--workers 1 --threads 4` because `JobRunner` and `Flask-Limiter` (`memory://`) store state in-process; multiple workers break async job polling.
-> - **Readiness & `/health`**: Prepare artifacts (`zkml-emotion prepare-backend`) and mount `/app/runtime_artifacts` before routing traffic so `GET /health` returns `200 {"status": "ready"}` instead of `503`.
+> - **Readiness, Ownership & `/health`**: Prepare artifacts inside the container's named volume (`zkml_artifacts:/app/runtime_artifacts`) before routing traffic so `GET /health` returns `200 {"status": "ready"}` instead of `503`. Because `TenSEALFHEBackend.prepare()` writes `runtime_artifacts/fhe/client_keyring_context.ts` with mode `0600` (`io_safe.py`) and `is_prepared()` reads it for SHA-256 verification, if you instead bind-mount host-prepared artifacts (`-v "$(pwd)/runtime_artifacts:/app/runtime_artifacts"`), assign ownership to UID `10001` (`chown -R 10001:10001 runtime_artifacts`) while preserving mode `0600` on `runtime_artifacts/fhe/client_keyring_context.ts`.
 > - **Cookies & TLS**: `Dockerfile` sets `ZKML_ENV=production`, which enforces `SESSION_COOKIE_SECURE=True` (cannot be disabled via `ZKML_SESSION_COOKIE_SECURE=false` while `ZKML_ENV=production`). Terminate HTTPS/TLS in front of the container, or pass `-e ZKML_ENV=development` for local non-TLS HTTP testing.
 
 ---
