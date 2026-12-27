@@ -313,7 +313,7 @@ def _verify_offline_health_smoke(workdir: Path, env: dict[str, str]) -> None:
                 "from zkml_emotion.ml.classifier import DEFAULT_HEAD_NPZ, DEFAULT_HEAD_MANIFEST; "
                 "from zkml_emotion.services.pipeline import AnalysisService; "
                 "from zkml_emotion.web import create_app; "
-                "spec = load_head_spec_from_npz(DEFAULT_HEAD_NPZ, DEFAULT_HEAD_MANIFEST); "
+                "spec = load_head_spec_from_npz(DEFAULT_HEAD_NPZ, DEFAULT_HEAD_MANIFEST)\n"
                 "class StubClassifier:\n"
                 "    profile_name = 'potion_8m'\n"
                 "    def head_spec(self): return spec\n"

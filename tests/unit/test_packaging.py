@@ -132,7 +132,7 @@ def test_install_sh_help_dry_run_update_and_init_env(tmp_path: Path) -> None:
         check=False,
     )
     assert dry_proc.returncode == 0
-    assert "uv sync --frozen --no-build --reinstall --no-dev" in dry_proc.stdout
+    assert "uv sync --frozen --reinstall --no-dev" in dry_proc.stdout
 
     _stage_install_fixture(tmp_path)
     init_proc = subprocess.run(  # nosec B603, B607
@@ -155,6 +155,28 @@ def test_install_sh_help_dry_run_update_and_init_env(tmp_path: Path) -> None:
     )
     assert reinit_proc.returncode == 0
     assert (tmp_path / ".env").read_text(encoding="utf-8") == "CUSTOM=keep\n"
+
+
+def test_install_sh_normalizes_relative_prefix(tmp_path: Path) -> None:
+    """Resolve relative --prefix against caller cwd before cd into repo root."""
+    _stage_install_fixture(tmp_path)
+    rel_dry = subprocess.run(  # nosec B603, B607
+        [  # noqa: S607
+            "bash",
+            "scripts/install.sh",
+            "--mode",
+            "runtime",
+            "--prefix",
+            "./rel_env",
+            "--dry-run",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert rel_dry.returncode == 0
+    assert f"UV_PROJECT_ENVIRONMENT={(tmp_path / 'rel_env').resolve()}" in rel_dry.stdout
 
 
 def test_install_sh_rejects_invalid_and_empty_extras() -> None:
@@ -322,3 +344,14 @@ def test_install_sh_uninstall_and_purge_artifacts_safety(tmp_path: Path) -> None
     assert not (artifacts_dir / "fhe").exists()
     assert (artifacts_dir / "custom_keep.txt").read_text(encoding="utf-8") == "preserve"
     assert sibling.read_text(encoding="utf-8") == "safe"
+
+
+def test_verify_packaging_offline_smoke_without_hf_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Execute verify_packaging --offline with empty HF_HOME to cover offline smoke path."""
+    empty_hf = tmp_path / "empty_hf"
+    empty_hf.mkdir()
+    monkeypatch.setenv("HF_HOME", str(empty_hf))
+    verify_packaging.verify_packaging(REPO_ROOT, offline=True)

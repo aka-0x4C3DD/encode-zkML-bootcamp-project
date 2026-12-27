@@ -248,10 +248,11 @@ build_uv_extra_args() {
 install_project_mode() {
   require_uv
   assert_safe_target "$PREFIX" "--prefix"
+  PREFIX="$(canonical_path "$PREFIX")"
   local extra_args=()
   build_uv_extra_args extra_args
 
-  local sync_args=(sync --frozen --no-build)
+  local sync_args=(sync --frozen)
   if [[ "$UPDATE" -eq 1 ]]; then
     sync_args+=(--reinstall)
   fi
@@ -320,6 +321,7 @@ resolve_wheel_target() {
 
 install_wheel_mode() {
   assert_safe_target "$PREFIX" "--prefix"
+  PREFIX="$(canonical_path "$PREFIX")"
   local staging_dir
   staging_dir="$(mktemp -d)"
   CLEANUP_DIRS+=("$staging_dir")
