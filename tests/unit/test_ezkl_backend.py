@@ -1,13 +1,15 @@
+"""Unit tests for plaintext, mock ZK, and EZKL Halo2 privacy backends."""
+
+import json
 import os
 from pathlib import Path
 
 import numpy as np
 import pytest
-from tests.conftest import make_synthetic_head_spec
-from tests.unit.slow_worker_stub import slow_spawn_prove_worker
 
+from tests.conftest import make_linear_head_spec, make_synthetic_head_spec
+from tests.unit.slow_worker_stub import slow_spawn_prove_worker
 from zkml_emotion.domain.exceptions import PrivacyBackendError
-from zkml_emotion.domain.models import EMOTION_LABELS, ClassificationHeadSpec
 from zkml_emotion.ml.head import forward_head
 from zkml_emotion.privacy.baseline import PlaintextBaselineBackend
 from zkml_emotion.privacy.mock_zk import MockZKBackend
@@ -15,6 +17,7 @@ from zkml_emotion.privacy.zk_ezkl import EZKLBackend
 
 
 def test_plaintext_and_mock_zk_report_honest_flags(tmp_path: Path) -> None:
+    """Report verified=False for plaintext/mock backends and is_mock=True only for mock ZK."""
     spec = make_synthetic_head_spec(tmp_path)
     x = np.ones((2, 256), dtype=np.float32) * 0.05
     expected = forward_head(spec, x)
@@ -32,7 +35,37 @@ def test_plaintext_and_mock_zk_report_honest_flags(tmp_path: Path) -> None:
     assert (tmp_path / "job_mk" / "mock_proof.json").is_file()
 
 
+def _assert_tampered_proof_and_vk_rejected(
+    backend: EZKLBackend,
+    tmp_path: Path,
+    art_dir: Path,
+    proof_path: Path,
+    sample_inputs: np.ndarray,
+) -> None:
+    """Verify tampered proof bytes and tampered verification keys are rejected."""
+    spec = make_synthetic_head_spec(tmp_path)
+    bad_proof = tmp_path / "tampered_proof.json"
+    proof_payload = json.loads(proof_path.read_text(encoding="utf-8"))
+    proof_payload["proof"][0] = int(proof_payload["proof"][0]) ^ 0x01
+    bad_proof.write_text(json.dumps(proof_payload), encoding="utf-8")
+    assert (
+        backend.verify_proof_file(
+            bad_proof,
+            art_dir / "settings.json",
+            art_dir / "vk.key",
+            art_dir / "kzg.srs",
+        )
+        is False
+    )
+
+    (art_dir / "vk.key").write_bytes(b"tampered")
+    assert backend.is_prepared(spec, art_dir) is False
+    with pytest.raises(PrivacyBackendError):
+        backend.execute(sample_inputs, spec, art_dir, tmp_path / "job_2")
+
+
 def test_ezkl_backend_end_to_end_prove_verify_and_tamper_rejection(tmp_path: Path) -> None:
+    """Prove and verify via EZKL end to end while rejecting caps and tampered artifacts."""
     spec = make_synthetic_head_spec(tmp_path)
     backend = EZKLBackend(max_zkp_posts=2, timeout_sec=60.0)
     art_dir = tmp_path / "ezkl_art"
@@ -64,33 +97,14 @@ def test_ezkl_backend_end_to_end_prove_verify_and_tamper_rejection(tmp_path: Pat
         )
         is True
     )
-
-    import json
-
-    bad_proof = tmp_path / "tampered_proof.json"
-    proof_payload = json.loads(proof_path.read_text(encoding="utf-8"))
-    proof_payload["proof"][0] = int(proof_payload["proof"][0]) ^ 0x01
-    bad_proof.write_text(json.dumps(proof_payload), encoding="utf-8")
-    assert (
-        backend.verify_proof_file(
-            bad_proof,
-            art_dir / "settings.json",
-            art_dir / "vk.key",
-            art_dir / "kzg.srs",
-        )
-        is False
-    )
-
-    (art_dir / "vk.key").write_bytes(b"tampered")
-    assert backend.is_prepared(spec, art_dir) is False
-    with pytest.raises(PrivacyBackendError):
-        backend.execute(x, spec, art_dir, tmp_path / "job_2")
+    _assert_tampered_proof_and_vk_rejected(backend, tmp_path, art_dir, proof_path, x)
 
 
 def test_ezkl_backend_rejects_mid_execution_vk_swap_and_timeout(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Detect mid-job verification key swaps, enforce timeouts, and fail on bad workers."""
     spec = make_synthetic_head_spec(tmp_path)
     backend = EZKLBackend(max_zkp_posts=2, timeout_sec=10.0)
     art_dir = tmp_path / "ezkl_art_swap"
@@ -98,7 +112,8 @@ def test_ezkl_backend_rejects_mid_execution_vk_swap_and_timeout(
 
     x = np.full((1, 256), 0.04, dtype=np.float32)
 
-    def swap_vk_prove(**kwargs):
+    def swap_vk_prove(**_kwargs: object) -> tuple[list[float], dict[str, object]]:
+        """Mutate vk.key mid-proof to verify digest-pinning catches TOCTOU tampering."""
         (art_dir / "vk.key").write_bytes(b"swapped-vk-mid-job")
         return ([0.1] * 7, {"sample_idx": 0, "verified": True})
 
@@ -136,25 +151,9 @@ def test_ezkl_backend_rejects_mid_execution_vk_swap_and_timeout(
 
 
 def test_ezkl_invalidates_when_profile_or_linear_weights_change(tmp_path: Path) -> None:
-    rng = np.random.default_rng(seed=11)
-    hartmann = ClassificationHeadSpec(
-        architecture="linear",
-        input_dim=64,
-        output_dim=7,
-        labels=EMOTION_LABELS,
-        w1=rng.normal(0.0, 0.05, size=(7, 64)).astype(np.float32),
-        b1=np.zeros((7,), dtype=np.float32),
-        profile_name="distilroberta_hartmann",
-    )
-    twitter = ClassificationHeadSpec(
-        architecture="linear",
-        input_dim=64,
-        output_dim=7,
-        labels=EMOTION_LABELS,
-        w1=rng.normal(0.0, 0.05, size=(7, 64)).astype(np.float32),
-        b1=np.zeros((7,), dtype=np.float32),
-        profile_name="twitter_roberta",
-    )
+    """Invalidate prepared EZKL artifacts when classifier profile or weights change."""
+    hartmann = make_linear_head_spec("distilroberta_hartmann", seed=11)
+    twitter = make_linear_head_spec("twitter_roberta", seed=12)
     art_dir = tmp_path / "ezkl_lin"
     EZKLBackend(classifier_profile="distilroberta_hartmann").prepare(hartmann, art_dir)
 

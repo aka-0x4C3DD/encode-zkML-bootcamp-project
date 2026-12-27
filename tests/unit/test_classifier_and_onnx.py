@@ -1,17 +1,27 @@
+"""Unit tests for classifier profiles, head SHA-256 verification, and ONNX export."""
+
 from __future__ import annotations
 
 import contextlib
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pytest
-from tests.conftest import make_synthetic_head_spec
 
+from tests.conftest import make_synthetic_head_spec
+from zkml_emotion.config import Settings
 from zkml_emotion.domain.exceptions import ModelLoadError
-from zkml_emotion.domain.models import EMOTION_LABELS, ClassificationHeadSpec, PostRecord
+from zkml_emotion.domain.models import (
+    EMOTION_LABELS,
+    ClassificationHeadSpec,
+    PostRecord,
+    PrivacyMode,
+)
+from zkml_emotion.logging_config import redact_text
+from zkml_emotion.ml import classifier as clf_mod
 from zkml_emotion.ml.classifier import (
     _POTION_ALLOW_PATTERNS,
     DEFAULT_HEAD_MANIFEST,
@@ -24,9 +34,11 @@ from zkml_emotion.ml.classifier import (
 )
 from zkml_emotion.ml.head import compute_head_fingerprint, forward_head, load_head_spec_from_npz
 from zkml_emotion.ml.onnx_exporter import export_head_to_onnx, verify_head_onnx
+from zkml_emotion.privacy.factory import create_privacy_backend
 
 
 def test_head_tamper_fails_sha256_check(tmp_path: Path) -> None:
+    """Reject head NPZ manifests whose SHA-256 digest does not match."""
     make_synthetic_head_spec(tmp_path)
     npz_path = tmp_path / "head.npz"
     manifest_path = tmp_path / "head.json"
@@ -42,6 +54,7 @@ def test_head_tamper_fails_sha256_check(tmp_path: Path) -> None:
 
 
 def test_onnx_export_parity_for_poly_mlp_and_linear(tmp_path: Path) -> None:
+    """Verify ONNX export matches NumPy forward pass for polynomial MLP and linear heads."""
     poly_spec = make_synthetic_head_spec(tmp_path)
     exported_poly = export_head_to_onnx(poly_spec, tmp_path / "poly.onnx")
     assert exported_poly.max_abs_diff < 1e-4
@@ -62,6 +75,7 @@ def test_onnx_export_parity_for_poly_mlp_and_linear(tmp_path: Path) -> None:
 
 
 def test_aggregate_predictions_handles_duplicate_posts_by_index() -> None:
+    """Preserve per-post similarity scores and counts even when post texts collide."""
     posts = [
         PostRecord(text="Duplicate post", similarity_score=0.9),
         PostRecord(text="Duplicate post", similarity_score=0.4),
@@ -85,6 +99,7 @@ def test_aggregate_predictions_handles_duplicate_posts_by_index() -> None:
 
 
 def test_bundled_distilled_potion_head_integrity_and_onnx(tmp_path: Path) -> None:
+    """Load the bundled potion-8M head artifact, verify integrity, and export ONNX."""
     spec = load_head_spec_from_npz(DEFAULT_HEAD_NPZ, DEFAULT_HEAD_MANIFEST)
     assert spec.architecture == "poly_mlp_2layer"
     assert spec.input_dim == 256
@@ -97,6 +112,7 @@ def test_bundled_distilled_potion_head_integrity_and_onnx(tmp_path: Path) -> Non
 
 
 def test_twitter_projection_matrix_maps_11_labels_to_canonical_7() -> None:
+    """Verify the Twitter RoBERTa projection matrix shape and expected polarity signs."""
     proj = _twitter_to_canonical_projection()
     assert proj.shape == (7, 11)
     assert proj[0, 0] == 1.0
@@ -104,8 +120,7 @@ def test_twitter_projection_matrix_maps_11_labels_to_canonical_7() -> None:
 
 
 def test_linear_head_fingerprint_changes_with_profile_or_weights() -> None:
-    from zkml_emotion.ml.head import compute_head_fingerprint
-
+    """Change head fingerprint whenever profile name or weight tensor changes."""
     base = ClassificationHeadSpec(
         architecture="linear",
         input_dim=8,
@@ -139,79 +154,103 @@ def test_linear_head_fingerprint_changes_with_profile_or_weights() -> None:
     assert compute_head_fingerprint(base) != compute_head_fingerprint(other_weights)
 
 
+class _FakeStaticModel:
+    """Minimal Model2Vec static encoder stub returning constant 256-dim embeddings."""
+
+    def encode(self, sentences: list[str], normalize: bool = True) -> np.ndarray:
+        """Return deterministic 256-dim embeddings matching sentence batch size."""
+        del normalize
+        return np.full((len(sentences), 256), 0.05, dtype=np.float32)
+
+
 def test_potion_classifier_with_mocked_encoder_and_factories(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from types import SimpleNamespace
-
-    from zkml_emotion.config import Settings
-    from zkml_emotion.logging_config import redact_text
-    from zkml_emotion.ml import classifier as clf_mod
-    from zkml_emotion.privacy.factory import create_privacy_backend
-
-    class _FakeStatic:
-        def encode(self, sentences, normalize=True):
-            return np.full((len(sentences), 256), 0.05, dtype=np.float32)
-
+    """Test Potion classifier pipeline, privacy backend factory, and log redaction."""
     monkeypatch.setattr(clf_mod, "snapshot_download", lambda **_: str(tmp_path))
     monkeypatch.setattr(
         clf_mod,
         "StaticModel",
-        SimpleNamespace(from_pretrained=lambda *a, **k: _FakeStatic()),
+        SimpleNamespace(from_pretrained=lambda *_a, **_k: _FakeStaticModel()),
     )
 
     cfg = Settings(env="testing", base_dir=tmp_path, runtime_dir=tmp_path / "rt")
-    potion_clf = clf_mod.create_classifier(cfg)
+    potion_clf = create_classifier(cfg)
     assert potion_clf.profile_name == "potion_8m"
     assert potion_clf.encode([]).shape == (0, 256)
     feats = potion_clf.extract_features(["great release!", "terrible bug"])
     assert feats.shape == (2, 256)
-    logits = forward_head(potion_clf.head_spec(), feats)
     agg = potion_clf.aggregate_from_logits(
         [PostRecord(text="great release!"), PostRecord(text="terrible bug")],
-        logits,
+        forward_head(potion_clf.head_spec(), feats),
     )
     assert agg.overall_emotion in EMOTION_LABELS
 
-    for mode in ("plaintext", "mock_zk", "fhe", "zkp"):
-        backend = create_privacy_backend(cfg, mode_override=mode)  # type: ignore[arg-type]
-        assert backend.mode == mode
+    modes: tuple[PrivacyMode, ...] = ("plaintext", "mock_zk", "fhe", "zkp")
+    for mode in modes:
+        assert create_privacy_backend(cfg, mode_override=mode).mode == mode
 
     scrubbed = redact_text("https://user:superpass@example.org Authorization: Bearer tok123")
     assert "superpass" not in scrubbed
     assert "tok123" not in scrubbed
 
 
-class _FakeBatchEncoding(dict):  # type: ignore[type-arg]
+class _FakeBatchEncoding(dict[str, Any]):
+    """Dictionary-backed fake HuggingFace BatchEncoding supporting ``.to(device)``."""
+
     def to(self, _device: object) -> _FakeBatchEncoding:
+        """Return self unchanged for offline CPU test execution."""
         return self
 
 
 class _FakeTensor:
+    """Lightweight NumPy-backed tensor double supporting slice/detach/cpu/numpy."""
+
     def __init__(self, arr: np.ndarray) -> None:
-        self._arr = np.asarray(arr, dtype=np.float32)
+        """Wrap array as float32 ndarray."""
+        self.arr = np.asarray(arr, dtype=np.float32)
 
     def detach(self) -> _FakeTensor:
+        """No-op detach returning self."""
         return self
 
     def cpu(self) -> _FakeTensor:
+        """No-op cpu transfer returning self."""
         return self
 
     def numpy(self) -> np.ndarray:
-        return self._arr
+        """Return underlying NumPy array."""
+        return self.arr
 
-    def __getitem__(self, item: object) -> _FakeTensor:
-        return _FakeTensor(self._arr[item])
+    def __getitem__(self, item: Any) -> _FakeTensor:
+        """Slice underlying NumPy array and wrap in a new _FakeTensor."""
+        return _FakeTensor(self.arr[item])
 
 
 class _FakeLinear:
+    """Minimal linear layer double matching PyTorch ``weight`` and ``bias`` attributes."""
+
     def __init__(self, weight: np.ndarray, bias: np.ndarray) -> None:
+        """Store weight and bias tensors."""
         self.weight = _FakeTensor(weight)
         self.bias = _FakeTensor(bias)
 
     def __call__(self, x: _FakeTensor) -> _FakeTensor:
-        return _FakeTensor(x._arr @ self.weight._arr.T + self.bias._arr)
+        """Compute affine projection ``x @ W^T + b``."""
+        return _FakeTensor(x.arr @ self.weight.arr.T + self.bias.arr)
+
+
+def _build_fake_transformer_weights(num_labels: int) -> dict[str, np.ndarray]:
+    """Generate deterministic dense and output-projection weights for fake transformers."""
+    hidden_dim = 768
+    rng = np.random.default_rng(seed=99 + num_labels)
+    return {
+        "dense_w": rng.normal(0.0, 0.05, size=(hidden_dim, hidden_dim)).astype(np.float32),
+        "dense_b": rng.normal(0.0, 0.02, size=(hidden_dim,)).astype(np.float32),
+        "out_w": rng.normal(0.0, 0.05, size=(num_labels, hidden_dim)).astype(np.float32),
+        "out_b": rng.normal(0.0, 0.05, size=(num_labels,)).astype(np.float32),
+    }
 
 
 def _install_fake_transformer_modules(
@@ -221,30 +260,22 @@ def _install_fake_transformer_modules(
     valid_head: bool = True,
 ) -> dict[str, Any]:
     """Install deterministic fake torch/transformers modules and record load kwargs."""
-    hidden_dim = 768
-    rng = np.random.default_rng(seed=99 + num_labels)
-    dense_w = rng.normal(0.0, 0.05, size=(hidden_dim, hidden_dim)).astype(np.float32)
-    dense_b = rng.normal(0.0, 0.02, size=(hidden_dim,)).astype(np.float32)
-    out_w = rng.normal(0.0, 0.05, size=(num_labels, hidden_dim)).astype(np.float32)
-    out_b = rng.normal(0.0, 0.05, size=(num_labels,)).astype(np.float32)
-    records: dict[str, Any] = {
-        "tokenizer_calls": [],
-        "model_calls": [],
-        "dense_w": dense_w,
-        "dense_b": dense_b,
-        "out_w": out_w,
-        "out_b": out_b,
-    }
+    weights = _build_fake_transformer_weights(num_labels)
+    records: dict[str, Any] = {"tokenizer_calls": [], "model_calls": [], **weights}
 
     def fake_roberta(input_ids: list[list[int]] | None = None, **_kw: object) -> SimpleNamespace:
+        """Return deterministic CLS hidden states matching input batch size."""
         batch = len(input_ids or [])
         cls_vectors = np.stack(
-            [np.linspace(0.1, 1.0, hidden_dim, dtype=np.float32) + idx for idx in range(batch)]
+            [np.linspace(0.1, 1.0, 768, dtype=np.float32) + idx for idx in range(batch)]
         )
         return SimpleNamespace(last_hidden_state=_FakeTensor(cls_vectors[:, None, :]))
 
     classifier_head = (
-        SimpleNamespace(dense=_FakeLinear(dense_w, dense_b), out_proj=_FakeLinear(out_w, out_b))
+        SimpleNamespace(
+            dense=_FakeLinear(weights["dense_w"], weights["dense_b"]),
+            out_proj=_FakeLinear(weights["out_w"], weights["out_b"]),
+        )
         if valid_head
         else SimpleNamespace()
     )
@@ -255,21 +286,20 @@ def _install_fake_transformer_modules(
         classifier=classifier_head,
     )
 
-    def fake_tokenizer(texts: list[str], **_kw: object) -> _FakeBatchEncoding:
-        return _FakeBatchEncoding({"input_ids": [[1, 2, 3] for _ in texts]})
-
     def load_tokenizer(model_id: str, **kwargs: object) -> object:
+        """Record tokenizer load arguments and return a fake tokenizer callable."""
         records["tokenizer_calls"].append((model_id, kwargs))
-        return fake_tokenizer
+        return lambda texts, **_kw: _FakeBatchEncoding({"input_ids": [[1, 2, 3] for _ in texts]})
 
     def load_model(model_id: str, **kwargs: object) -> object:
+        """Record model load arguments and return the fake RoBERTa model."""
         records["model_calls"].append((model_id, kwargs))
         return fake_model
 
     fake_torch = SimpleNamespace(
         device=lambda name: name,
         no_grad=contextlib.nullcontext,
-        tanh=lambda tensor: _FakeTensor(np.tanh(tensor._arr)),
+        tanh=lambda tensor: _FakeTensor(np.tanh(tensor.arr)),
     )
     fake_transformers = SimpleNamespace(
         AutoTokenizer=SimpleNamespace(from_pretrained=load_tokenizer),
@@ -284,12 +314,11 @@ def test_potion_classifier_passes_pinned_revision_and_safetensors_allowlist(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from zkml_emotion.config import Settings
-    from zkml_emotion.ml import classifier as clf_mod
-
+    """Pin 40-char commit revision and safetensors-only allowlist when downloading Potion."""
     seen_downloads: list[dict[str, Any]] = []
 
     def fake_snapshot_download(**kwargs: Any) -> str:
+        """Record snapshot_download kwargs and return temporary model dir."""
         seen_downloads.append(kwargs)
         return str(tmp_path)
 
@@ -315,8 +344,7 @@ def test_transformer_classifier_hartmann_and_trust_remote_code_false(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from zkml_emotion.config import Settings
-
+    """Verify Hartmann RoBERTa loads with trust_remote_code=False and linear parity."""
     records = _install_fake_transformer_modules(monkeypatch, num_labels=7)
     cfg = Settings(
         env="testing",
@@ -361,8 +389,7 @@ def test_transformer_classifier_twitter_roberta_projection_and_fingerprint(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from zkml_emotion.config import Settings
-
+    """Verify Twitter RoBERTa projects 11 logits into canonical 7 with matching fingerprint."""
     records = _install_fake_transformer_modules(monkeypatch, num_labels=11)
     cfg = Settings(
         env="testing",
@@ -404,8 +431,9 @@ def test_transformer_classifier_twitter_roberta_projection_and_fingerprint(
 def test_transformer_classifier_rejects_invalid_profile_and_malformed_head(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Reject unknown profiles, malformed classifier heads, and missing transformers extra."""
     with pytest.raises(ModelLoadError, match="Unsupported transformer profile"):
-        TransformerEmotionClassifier("invalid_profile", "org/model", "a" * 40)  # type: ignore[arg-type]
+        TransformerEmotionClassifier(cast(Any, "invalid_profile"), "org/model", "a" * 40)
 
     _install_fake_transformer_modules(monkeypatch, num_labels=7, valid_head=False)
     with pytest.raises(ModelLoadError, match="Failed to load transformer model"):
