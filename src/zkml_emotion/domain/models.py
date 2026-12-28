@@ -45,12 +45,13 @@ class QueryPlan:
 
 @dataclass(frozen=True, slots=True)
 class PostRecord:
-    """Normalized social post retrieved from Bluesky."""
+    """Normalized social post or user-entered text record."""
 
     text: str
     uri: str = ""
     created_at: str = ""
     similarity_score: float = 0.0
+    source: str = "search"
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +125,7 @@ class AnalysisResult:
     privacy: dict[str, Any]
     classifier_profile: str
     head_architecture: str
+    data_source: str = "bluesky_search"
 
 
 @dataclass(slots=True)
