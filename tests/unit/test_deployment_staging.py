@@ -92,11 +92,15 @@ class _FakeHfApi:
         host: str | None = None,
         *,
         runtime_shas: list[str] | None = None,
+        info_shas: list[str] | None = None,
+        fail_runtime_once: bool = False,
         upload_oid: str = "revnew123456",
     ) -> None:
         """Initialize scripted runtime stages, revisions, and optional Space host override."""
         self.stages = list(stages)
         self.runtime_shas = list(runtime_shas or [])
+        self.info_shas = list(info_shas) if info_shas is not None else [upload_oid]
+        self.fail_runtime_once = fail_runtime_once
         self.upload_oid = upload_oid
         self.last_release_sha = ""
         self.host = host
@@ -139,11 +143,17 @@ class _FakeHfApi:
     def space_info(self, space_id: str) -> Any:
         """Return Space metadata namespace with optional host and active HEAD SHA."""
         del space_id
-        return type("SpaceInfo", (), {"host": self.host, "sha": self.upload_oid, "runtime": None})()
+        sha = self.info_shas.pop(0) if len(self.info_shas) > 1 else (
+            self.info_shas[0] if self.info_shas else self.upload_oid
+        )
+        return type("SpaceInfo", (), {"host": self.host, "sha": sha, "runtime": None})()
 
     def get_space_runtime(self, space_id: str) -> Any:
         """Pop the next scripted runtime stage and optional raw SHA."""
         del space_id
+        if self.fail_runtime_once:
+            self.fail_runtime_once = False
+            raise OSError("Transient Space runtime poll error")
         stage = self.stages.pop(0) if len(self.stages) > 1 else self.stages[0]
         raw_sha = (
             self.runtime_shas.pop(0)
@@ -319,7 +329,11 @@ def test_hf_space_deploy_waits_for_new_revision_and_rejects_stale_running(
     monkeypatch.setenv("GITHUB_SHA", "deadbeef1234567890")
     monkeypatch.setattr(hf_space.time, "sleep", lambda _s: None)
 
-    api_stale = _FakeHfApi(stages=["RUNNING", "BUILDING", "RUNNING"])
+    api_stale = _FakeHfApi(
+        stages=["RUNNING", "BUILDING", "RUNNING"],
+        info_shas=["rev-old", "revnew123456"],
+        fail_runtime_once=True,
+    )
     http_stale = _FakeHTTPSConnectionFactory(
         {
             "/health": [
@@ -336,8 +350,14 @@ def test_hf_space_deploy_waits_for_new_revision_and_rejects_stale_running(
     )
     monkeypatch.setattr(huggingface_hub, "HfApi", api_stale)
     monkeypatch.setattr(hf_space.http.client, "HTTPSConnection", http_stale)
-    assert hf_space.deploy_space(REPO_ROOT, "aka-0x4C3DD/zkml-emotion") == (
-        "https://aka-0x4c3dd-zkml-emotion.hf.space"
+    assert (
+        hf_space.deploy_space(
+            REPO_ROOT,
+            "aka-0x4C3DD/zkml-emotion",
+            runtime_deadline_sec=30.0,
+            poll_interval_sec=0.0,
+        )
+        == "https://aka-0x4c3dd-zkml-emotion.hf.space"
     )
     assert [req[3] for req in http_stale.requests] == ["/health", "/health", "/"]
 
@@ -583,6 +603,7 @@ def test_verify_live_deployment_polls_health_checks_headers_and_triggers_hook(
         verify_live_deployment._resolve_safe_output_path(str(sym_outside / "out.txt"))
     assert verify_live_deployment._release_matches("v1.2.3", "v1.2.3")
     assert verify_live_deployment._release_matches("abcdef123456", "abcdef1234567890")
+    assert not verify_live_deployment._release_matches("x", "x")
     assert not verify_live_deployment._release_matches("abcdef1", "abcdef123456")
     assert not verify_live_deployment._release_matches("abcdef123456", "a")
     real_prefix = tmp_path / "real_os"
@@ -591,6 +612,10 @@ def test_verify_live_deployment_polls_health_checks_headers_and_triggers_hook(
     alias_prefix = tmp_path / "alias_os"
     alias_prefix.symlink_to(real_prefix)
     monkeypatch.setenv("RUNNER_TEMP", str(real_runner))
+    sym_to_root = real_runner / "sym_to_root"
+    sym_to_root.symlink_to(real_runner)
+    with pytest.raises(ValueError, match="symlinked"):
+        verify_live_deployment._resolve_safe_output_path(str(sym_to_root / "out.txt"))
     alias_out = alias_prefix / "runner_temp" / "nested" / "out.txt"
     assert verify_live_deployment._resolve_safe_output_path(str(alias_out)) == (
         real_runner / "nested" / "out.txt"

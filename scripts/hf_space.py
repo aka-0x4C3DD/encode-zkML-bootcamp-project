@@ -227,16 +227,27 @@ def _resolve_live_space_url(
     space_id: str,
     *,
     expected_revision: str = "",
+    deadline_sec: float = 30.0,
+    poll_interval_sec: float = 2.0,
 ) -> str:
-    """Query Space info, verify uploaded commit HEAD when given, and return HTTPS URL."""
-    info = api.space_info(space_id)
+    """Poll Space info until HEAD converges (or sha is omitted) and return HTTPS URL."""
     expected_clean = expected_revision.strip().lower()
-    if expected_clean:
-        repo_sha = str(getattr(info, "sha", "") or "").strip().lower()
-        if repo_sha != expected_clean:
+    deadline = time.monotonic() + deadline_sec
+    last_sha = ""
+    while True:
+        try:
+            info = api.space_info(space_id)
+            last_sha = str(getattr(info, "sha", "") or "").strip().lower()
+            if not expected_clean or not last_sha or last_sha == expected_clean:
+                break
+        except (http.client.HTTPException, TimeoutError, OSError):
+            if time.monotonic() >= deadline:
+                raise
+        if time.monotonic() >= deadline:
             raise RuntimeError(
-                f"Space repository HEAD {repo_sha!r} != uploaded commit {expected_clean!r}."
+                f"Space repository HEAD {last_sha!r} != uploaded commit {expected_clean!r}."
             )
+        time.sleep(poll_interval_sec)
     host = getattr(info, "host", None)
     if not host:
         runtime = getattr(info, "runtime", None)
@@ -308,7 +319,11 @@ def _wait_for_health_ready(
     health_url = f"{space_url}/health"
     deadline = time.monotonic() + deadline_sec
     while time.monotonic() < deadline:
-        if _is_space_running(api, space_id) and _probe_health_once(
+        try:
+            running = _is_space_running(api, space_id)
+        except (http.client.HTTPException, TimeoutError, OSError):
+            running = False
+        if running and _probe_health_once(
             health_url, expected_release=expected_release
         ):
             return
@@ -371,7 +386,13 @@ def deploy_space(
     if not uploaded_revision:
         raise RuntimeError("upload_folder did not return a commit revision id.")
 
-    space_url = _resolve_live_space_url(api, space_id, expected_revision=uploaded_revision)
+    space_url = _resolve_live_space_url(
+        api,
+        space_id,
+        expected_revision=uploaded_revision,
+        deadline_sec=min(runtime_deadline_sec, 30.0),
+        poll_interval_sec=poll_interval_sec,
+    )
     _wait_for_health_ready(
         space_url,
         expected_release=deploy_release,

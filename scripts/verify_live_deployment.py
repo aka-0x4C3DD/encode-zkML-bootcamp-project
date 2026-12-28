@@ -72,7 +72,7 @@ def _release_matches(actual: object, expected_sha: str) -> bool:
         return False
     norm_actual = actual.strip().lower()
     norm_expected = expected_sha.strip().lower()
-    if not norm_actual or len(norm_expected) < 6:
+    if not norm_actual or len(norm_expected) < 6 or len(norm_actual) < 6:
         return False
     if norm_actual == norm_expected:
         return True
@@ -135,8 +135,6 @@ def _resolve_safe_output_path(raw_path: str) -> Path:
         if curr in raw_allowed or curr in allowed_roots or curr.parent == curr:
             break
         if curr.is_symlink():
-            if curr.resolve() in allowed_roots:
-                break
             raise ValueError("Refusing symlinked github-output path.")
         if curr.resolve() in allowed_roots:
             break
