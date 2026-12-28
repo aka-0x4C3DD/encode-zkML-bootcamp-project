@@ -473,7 +473,17 @@ def test_verify_live_deployment_polls_health_checks_headers_and_triggers_hook(
     symlink_out.symlink_to(tmp_path / "real_target.txt")
     with pytest.raises(ValueError, match="symlinked"):
         verify_live_deployment._resolve_safe_output_path(str(symlink_out))
+    symlink_dir = tmp_path / "sym_parent"
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    symlink_dir.symlink_to(real_dir)
+    with pytest.raises(ValueError, match="symlinked"):
+        verify_live_deployment._resolve_safe_output_path(str(symlink_dir / "out.txt"))
+    with pytest.raises(ValueError, match="parent traversal"):
+        verify_live_deployment._resolve_safe_output_path(str(real_dir / ".." / "out.txt"))
+    assert verify_live_deployment._release_matches("v1.2.3", "v1.2.3")
     assert not verify_live_deployment._release_matches("abcdef1", "abcdef123456")
+    assert not verify_live_deployment._release_matches("abcdef123456", "a")
     assert verify_live_deployment.main(["--app-url", "http://insecure.invalid"]) == 2
 
 

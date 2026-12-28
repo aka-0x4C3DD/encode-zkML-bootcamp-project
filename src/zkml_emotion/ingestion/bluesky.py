@@ -227,7 +227,11 @@ def _filter_topic_relevant_posts(
     kw_tokens = [
         tok
         for kw in query_plan.keywords
-        for tok in re.findall(r"[a-z0-9_]{2,}", kw.lower())
+        for tok in (
+            *re.findall(r"[a-z0-9_]{2,}", kw.lower()),
+            re.sub(r"[^a-z0-9_]", "", kw.lower()),
+        )
+        if len(tok) >= 2
     ]
     q_tokens = re.findall(r"[a-z0-9_]{3,}", query_plan.original_question.lower())
     terms = tuple(dict.fromkeys([*kw_tokens, *q_tokens]))

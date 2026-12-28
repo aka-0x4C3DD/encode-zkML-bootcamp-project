@@ -154,7 +154,7 @@ def _register_security_hooks(
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         if not allow_frame_embed:
             response.headers.setdefault("X-Frame-Options", "DENY")
-        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
         response.headers.setdefault(
             "Permissions-Policy",
             "geolocation=(), microphone=(), camera=()",

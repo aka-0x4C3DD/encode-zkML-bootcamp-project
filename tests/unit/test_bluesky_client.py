@@ -194,9 +194,9 @@ def test_unauthenticated_search_outage_falls_back_to_public_whats_hot_feed() -> 
     client = BlueskyClient(client_factory=lambda **_: fake_client, max_retries=0)
 
     plan = QueryPlan(
-        original_question="zk-ml privacy",
-        primary_query="zkml",
-        keywords=("zk-ml", "zkml"),
+        original_question="privacy audit",
+        primary_query="zk-ml",
+        keywords=("zk-ml",),
     )
     posts = client.search(plan, limit=5)
     assert [p.text for p in posts] == ["Live zkml feed post"]

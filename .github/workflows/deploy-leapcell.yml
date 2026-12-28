@@ -31,7 +31,7 @@ jobs:
         env:
           LIVE_APP_URL: ${{ vars.LIVE_APP_URL }}
           LEAPCELL_DEPLOY_HOOK_URL: ${{ secrets.LEAPCELL_DEPLOY_HOOK_URL }}
-          EXPECTED_RELEASE_SHA: ${{ vars.VERIFY_RELEASE_SHA == 'true' && github.sha || '' }}
+          EXPECTED_RELEASE_SHA: ${{ vars.SKIP_RELEASE_SHA_VERIFY != 'true' && github.sha || '' }}
         run: |
           set -euo pipefail
           python3 scripts/verify_live_deployment.py \

@@ -64,11 +64,17 @@ def _trigger_deploy_hook(hook_url: str) -> None:
 
 
 def _release_matches(actual: object, expected_sha: str) -> bool:
-    """Return True when /health release string matches expected SHA (>= 12 chars prefix)."""
-    if not isinstance(actual, str) or len(actual.strip()) < 12:
+    """Return True when /health release matches exact tag (>=6 chars) or 12+ char SHA prefix."""
+    if not isinstance(actual, str):
         return False
     norm_actual = actual.strip().lower()
     norm_expected = expected_sha.strip().lower()
+    if not norm_actual or len(norm_expected) < 6:
+        return False
+    if norm_actual == norm_expected:
+        return True
+    if len(norm_actual) < 12 or len(norm_expected) < 12:
+        return False
     shorter, longer = sorted((norm_actual, norm_expected), key=len)
     return longer.startswith(shorter)
 
@@ -106,30 +112,41 @@ def _verify_home_headers(app_url: str) -> None:
 
 
 def _resolve_safe_output_path(raw_path: str) -> Path:
-    """Resolve CI output file path safely after rejecting symlinks before dereferencing."""
-    unresolved = Path(raw_path)
-    if unresolved.is_symlink():
-        raise ValueError("Refusing symlinked github-output path.")
-    candidate = unresolved.resolve()
-    if candidate.is_symlink():
-        raise ValueError("Refusing symlinked github-output path.")
-    allowed_roots = [Path(tempfile.gettempdir()).resolve(), Path.cwd().resolve()]
+    """Resolve CI output path cleanly, rejecting traversal and symlinks before dereferencing."""
+    raw_input = Path(raw_path)
+    if ".." in raw_input.parts:
+        raise ValueError("Refusing parent traversal in github-output path.")
+    raw_allowed = [Path(tempfile.gettempdir()), Path.cwd()]
     runner_temp = os.environ.get("RUNNER_TEMP", "").strip()
     if runner_temp:
-        allowed_roots.append(Path(runner_temp).resolve())
+        raw_allowed.append(Path(runner_temp))
     runner_work = os.environ.get("GITHUB_WORKSPACE", "").strip()
     if runner_work:
-        allowed_roots.append(Path(runner_work).resolve().parent)
+        raw_allowed.append(Path(runner_work).parent)
+    allowed_roots = [root.resolve() for root in raw_allowed]
+
+    full_input = raw_input if raw_input.is_absolute() else Path.cwd() / raw_input
+    curr = full_input
+    while True:
+        if curr.is_symlink():
+            raise ValueError("Refusing symlinked github-output path.")
+        if curr in raw_allowed or curr in allowed_roots or curr.parent == curr:
+            break
+        curr = curr.parent
+
+    candidate = full_input.resolve()
     if not any(candidate == root or candidate.is_relative_to(root) for root in allowed_roots):
         raise ValueError(f"Unsafe github-output path outside allowed CI/temp roots: {candidate}")
     return candidate
 
 
 def _write_app_url_output(raw_output_path: str, app_url: str) -> None:
-    """Write validated app_url output line into GITHUB_OUTPUT cleanly without traversal."""
+    """Write validated app_url output line into GITHUB_OUTPUT with O_NOFOLLOW."""
     safe_path = _resolve_safe_output_path(raw_output_path)
     safe_path.parent.mkdir(parents=True, exist_ok=True)
-    with safe_path.open("a", encoding="utf-8") as fh:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(safe_path, flags, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
         fh.write(f"app_url={app_url}\n")
 
 

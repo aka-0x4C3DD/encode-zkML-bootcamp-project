@@ -74,7 +74,7 @@ def test_app_security_headers_debug_off_and_csrf_enforced(tmp_path: Path) -> Non
     assert "Content-Security-Policy" in home.headers
     assert home.headers["X-Content-Type-Options"] == "nosniff"
     assert home.headers["X-Frame-Options"] == "DENY"
-    assert home.headers["Referrer-Policy"] == "no-referrer"
+    assert home.headers["Referrer-Policy"] == "same-origin"
 
     no_csrf = client.post("/api/v1/analyze", json={"question": "ethereum zkml"})
     assert no_csrf.status_code == 400
