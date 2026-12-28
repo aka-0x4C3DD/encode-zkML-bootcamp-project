@@ -64,21 +64,17 @@ def _trigger_deploy_hook(hook_url: str) -> None:
 
 
 def _release_matches(actual: object, expected_sha: str) -> bool:
-    """Return True when /health release string matches expected commit SHA prefix/full."""
-    if not isinstance(actual, str) or len(actual.strip()) < 7:
+    """Return True when /health release string matches expected SHA (>= 12 chars prefix)."""
+    if not isinstance(actual, str) or len(actual.strip()) < 12:
         return False
     norm_actual = actual.strip().lower()
     norm_expected = expected_sha.strip().lower()
-    return norm_actual.startswith(norm_expected[:7]) or norm_expected.startswith(norm_actual[:7])
+    shorter, longer = sorted((norm_actual, norm_expected), key=len)
+    return longer.startswith(shorter)
 
 
-def _check_health_ready(
-    app_url: str,
-    *,
-    expected_sha: str = "",
-    require_release_match: bool = False,
-) -> bool:
-    """Return True if GET /health is ready JSON and matches expected release when provided."""
+def _check_health_ready(app_url: str, *, expected_sha: str = "") -> bool:
+    """Return True if GET /health is ready JSON and strictly matches expected_sha when set."""
     status, _, raw = _https_request("GET", f"{app_url}/health", timeout_sec=15.0)
     if status != 200:
         return False
@@ -94,9 +90,7 @@ def _check_health_ready(
         return False
     clean_expected = expected_sha.strip()
     if clean_expected:
-        actual_release = data.get("release")
-        if require_release_match or actual_release is not None:
-            return _release_matches(actual_release, clean_expected)
+        return _release_matches(data.get("release"), clean_expected)
     return True
 
 
@@ -112,8 +106,11 @@ def _verify_home_headers(app_url: str) -> None:
 
 
 def _resolve_safe_output_path(raw_path: str) -> Path:
-    """Resolve CI output file path safely inside existing file, RUNNER_TEMP, tempdir, or cwd."""
-    candidate = Path(raw_path).resolve()
+    """Resolve CI output file path safely after rejecting symlinks before dereferencing."""
+    unresolved = Path(raw_path)
+    if unresolved.is_symlink():
+        raise ValueError("Refusing symlinked github-output path.")
+    candidate = unresolved.resolve()
     if candidate.is_symlink():
         raise ValueError("Refusing symlinked github-output path.")
     allowed_roots = [Path(tempfile.gettempdir()).resolve(), Path.cwd().resolve()]
@@ -155,11 +152,7 @@ def verify_live_deployment(
     deadline = time.monotonic() + deadline_sec
     while time.monotonic() < deadline:
         try:
-            if _check_health_ready(
-                app_url,
-                expected_sha=expected_sha,
-                require_release_match=using_hook,
-            ):
+            if _check_health_ready(app_url, expected_sha=expected_sha):
                 _verify_home_headers(app_url)
                 gh_output = os.environ.get("GITHUB_OUTPUT", "").strip()
                 if gh_output:

@@ -6,7 +6,7 @@ import base64
 import binascii
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from zkml_emotion.domain.exceptions import ValidationError
 from zkml_emotion.domain.models import PrivacyMode
@@ -45,6 +45,12 @@ class AnalyzeRequest(BaseModel):
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+    @model_validator(mode="after")
+    def _validate_credential_pair(self) -> AnalyzeRequest:
+        if bool(self.username) != bool(self.password):
+            raise ValueError("Both username and password must be supplied together.")
+        return self
 
 
 class AuthTestRequest(BaseModel):

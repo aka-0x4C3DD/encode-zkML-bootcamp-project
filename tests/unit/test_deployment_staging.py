@@ -10,6 +10,7 @@ import stat
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import huggingface_hub
 import pytest
@@ -317,8 +318,18 @@ def test_build_pages_renders_assets_escapes_urls_and_rejects_broken_assets(
     assert "Launch Live Web App" in rendered
     extractor = build_pages._RelativeLinkExtractor()
     extractor.feed(rendered)
-    assert "https://aka-0x4c3dd-zkml-emotion.hf.space" in extractor.refs
-    assert "https://aka-0x4c3dd.github.io/encode-zkML-bootcamp-project/?tag=a&b=1" in extractor.refs
+    parsed_refs = [urlparse(ref) for ref in extractor.refs]
+    assert any(
+        p.scheme == "https" and p.netloc == "aka-0x4c3dd-zkml-emotion.hf.space"
+        for p in parsed_refs
+    )
+    assert any(
+        p.scheme == "https"
+        and p.netloc == "aka-0x4c3dd.github.io"
+        and p.path == "/encode-zkML-bootcamp-project/"
+        and p.query == "tag=a&b=1"
+        for p in parsed_refs
+    )
 
     for rel in (
         ".nojekyll",
@@ -458,6 +469,11 @@ def test_verify_live_deployment_polls_health_checks_headers_and_triggers_hook(
         )
     with pytest.raises(ValueError, match="Unsafe github-output"):
         verify_live_deployment._write_app_url_output("/etc/zkml-escape-out", "https://a.example")
+    symlink_out = tmp_path / "sym_out.txt"
+    symlink_out.symlink_to(tmp_path / "real_target.txt")
+    with pytest.raises(ValueError, match="symlinked"):
+        verify_live_deployment._resolve_safe_output_path(str(symlink_out))
+    assert not verify_live_deployment._release_matches("abcdef1", "abcdef123456")
     assert verify_live_deployment.main(["--app-url", "http://insecure.invalid"]) == 2
 
 

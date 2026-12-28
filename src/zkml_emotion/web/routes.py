@@ -109,7 +109,7 @@ def health() -> tuple[Response, int]:
     }
     release_id = state.settings.resolve_release_id()
     if release_id:
-        body["release"] = release_id
+        body["release"] = release_id[:12]
     return jsonify(body), status_code
 
 

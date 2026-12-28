@@ -223,15 +223,14 @@ def _filter_topic_relevant_posts(
     posts: list[PostRecord],
     query_plan: QueryPlan,
 ) -> list[PostRecord]:
-    """Retain only posts matching at least one query keyword/term to avoid unrelated noise."""
-    raw_terms = [
-        term.lower()
-        for term in (
-            *query_plan.keywords,
-            *re.findall(r"[A-Za-z0-9_]{3,}", query_plan.original_question),
-        )
+    """Retain only posts matching normalized query tokens to avoid unrelated noise."""
+    kw_tokens = [
+        tok
+        for kw in query_plan.keywords
+        for tok in re.findall(r"[a-z0-9_]{2,}", kw.lower())
     ]
-    terms = tuple(dict.fromkeys(term for term in raw_terms if len(term) >= 2))
+    q_tokens = re.findall(r"[a-z0-9_]{3,}", query_plan.original_question.lower())
+    terms = tuple(dict.fromkeys([*kw_tokens, *q_tokens]))
     if not terms:
         return []
     matched: list[PostRecord] = []

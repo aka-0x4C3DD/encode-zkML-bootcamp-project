@@ -185,8 +185,7 @@ def test_unauthenticated_search_outage_falls_back_to_public_whats_hot_feed() -> 
         ],
     )
 
-    def _get_feed(params: dict, timeout: float = 10.0) -> SimpleNamespace:
-        del timeout
+    def _get_feed(params: dict) -> SimpleNamespace:
         fake_feed.feed_calls.append(params)
         return SimpleNamespace(feed=fake_feed.feed_posts)
 
@@ -194,7 +193,11 @@ def test_unauthenticated_search_outage_falls_back_to_public_whats_hot_feed() -> 
     fake_client = SimpleNamespace(app=SimpleNamespace(bsky=SimpleNamespace(feed=fake_feed)))
     client = BlueskyClient(client_factory=lambda **_: fake_client, max_retries=0)
 
-    plan = QueryPlan(original_question="zkml privacy", primary_query="zkml", keywords=("zkml",))
+    plan = QueryPlan(
+        original_question="zk-ml privacy",
+        primary_query="zkml",
+        keywords=("zk-ml", "zkml"),
+    )
     posts = client.search(plan, limit=5)
     assert [p.text for p in posts] == ["Live zkml feed post"]
     assert fake_feed.feed_calls and fake_feed.feed_calls[0]["limit"] == 100

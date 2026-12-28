@@ -371,10 +371,22 @@ def test_sync_ui_mode_and_server_bluesky_credential_fallback(tmp_path: Path) -> 
     assert body["privacy"]["mode"] == "fhe" and body["privacy"]["verified"] is True
     assert "job_id" not in body
 
+    partial = client.post(
+        "/api/v1/analyze",
+        json={"question": "partial user", "limit": 2, "username": "only.user"},
+        headers={"X-CSRFToken": tok},
+    )
+    assert partial.status_code == 400
+
     cfg.allow_operator_bluesky_fallback = True
     client.post(
         "/api/v1/analyze",
-        json={"question": "partial user", "limit": 2, "username": "only.user"},
+        json={
+            "question": "explicit user",
+            "limit": 2,
+            "username": "caller.bsky.social",
+            "password": "caller-app-password",
+        },
         headers={"X-CSRFToken": tok},
     )
     client.post(
@@ -384,7 +396,7 @@ def test_sync_ui_mode_and_server_bluesky_credential_fallback(tmp_path: Path) -> 
     )
     assert spy_fetcher.seen_credentials == [
         None,
-        None,
+        ("caller.bsky.social", "caller-app-password"),
         ("bot.bsky.social", "fallback-app-password"),
     ]
     assert "fallback-app-password" not in repr(cfg)
