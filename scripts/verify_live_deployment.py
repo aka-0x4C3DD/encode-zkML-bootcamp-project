@@ -83,6 +83,16 @@ def _release_matches(actual: object, expected_sha: str) -> bool:
     )
 
 
+def _payload_matches_health(data: object, expected_sha: str) -> bool:
+    """Validate /health JSON payload readiness and expected release SHA when supplied."""
+    if not isinstance(data, dict) or data.get("status") != "ready":
+        return False
+    if not data.get("backend_prepared"):
+        return False
+    clean_expected = expected_sha.strip()
+    return _release_matches(data.get("release"), clean_expected) if clean_expected else True
+
+
 def _check_health_ready(app_url: str, *, expected_sha: str = "") -> bool:
     """Return True if GET /health is ready JSON and strictly matches expected_sha when set."""
     status, _, raw = _https_request("GET", f"{app_url}/health", timeout_sec=15.0)
@@ -92,16 +102,7 @@ def _check_health_ready(app_url: str, *, expected_sha: str = "") -> bool:
         data = json.loads(raw.decode("utf-8", errors="replace"))
     except ValueError:
         return False
-    if (
-        not isinstance(data, dict)
-        or data.get("status") != "ready"
-        or not data.get("backend_prepared")
-    ):
-        return False
-    clean_expected = expected_sha.strip()
-    if clean_expected:
-        return _release_matches(data.get("release"), clean_expected)
-    return True
+    return _payload_matches_health(data, expected_sha)
 
 
 def _verify_home_headers(app_url: str) -> None:
@@ -115,31 +116,40 @@ def _verify_home_headers(app_url: str) -> None:
         raise RuntimeError("Live GET / response missing X-Content-Type-Options: nosniff.")
 
 
-def _resolve_safe_output_path(raw_path: str) -> Path:
-    """Resolve CI output path cleanly, rejecting traversal and symlinks before dereferencing."""
-    raw_input = Path(raw_path)
-    if ".." in raw_input.parts:
-        raise ValueError("Refusing parent traversal in github-output path.")
+def _collect_allowed_output_roots() -> tuple[list[Path], list[Path]]:
+    """Return raw and resolved allowed CI/temp root directories for GITHUB_OUTPUT."""
     raw_allowed = [Path(tempfile.gettempdir()), Path.cwd()]
-    runner_temp = os.environ.get("RUNNER_TEMP", "").strip()
-    if runner_temp:
-        raw_allowed.append(Path(runner_temp))
-    runner_work = os.environ.get("GITHUB_WORKSPACE", "").strip()
-    if runner_work:
-        raw_allowed.append(Path(runner_work).parent)
-    allowed_roots = [root.resolve() for root in raw_allowed]
+    for env_key, use_parent in (("RUNNER_TEMP", False), ("GITHUB_WORKSPACE", True)):
+        raw_val = os.environ.get(env_key, "").strip()
+        if raw_val:
+            entry = Path(raw_val)
+            raw_allowed.append(entry.parent if use_parent else entry)
+    return raw_allowed, [root.resolve() for root in raw_allowed]
 
-    full_input = raw_input if raw_input.is_absolute() else Path.cwd() / raw_input
+
+def _reject_symlinked_ancestors(
+    full_input: Path,
+    raw_allowed: list[Path],
+    allowed_roots: list[Path],
+) -> None:
+    """Reject any symlink component below allowed CI/temp roots prior to resolution."""
     curr = full_input
-    while True:
-        if curr in raw_allowed or curr in allowed_roots or curr.parent == curr:
-            break
+    while curr not in raw_allowed and curr not in allowed_roots and curr.parent != curr:
         if curr.is_symlink():
             raise ValueError("Refusing symlinked github-output path.")
         if curr.resolve() in allowed_roots:
             break
         curr = curr.parent
 
+
+def _resolve_safe_output_path(raw_path: str) -> Path:
+    """Resolve CI output path cleanly, rejecting traversal and symlinks before dereferencing."""
+    raw_input = Path(raw_path)
+    if ".." in raw_input.parts:
+        raise ValueError("Refusing parent traversal in github-output path.")
+    raw_allowed, allowed_roots = _collect_allowed_output_roots()
+    full_input = raw_input if raw_input.is_absolute() else Path.cwd() / raw_input
+    _reject_symlinked_ancestors(full_input, raw_allowed, allowed_roots)
     candidate = full_input.resolve()
     if not any(candidate == root or candidate.is_relative_to(root) for root in allowed_roots):
         raise ValueError(f"Unsafe github-output path outside allowed CI/temp roots: {candidate}")

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import http.client
+import importlib
 import json
 import os
 import re
@@ -13,6 +14,7 @@ import shutil
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -182,25 +184,31 @@ def _normalize_slug(segment: str, label: str) -> str:
     return slug
 
 
+def _validate_https_space_candidate(candidate: str) -> str:
+    """Validate candidate Space URL uses HTTPS without credentials or whitespace."""
+    parsed = urlparse(candidate)
+    valid = (
+        parsed.scheme == "https"
+        and bool(parsed.netloc)
+        and "@" not in parsed.netloc
+        and not any(ch.isspace() for ch in candidate)
+    )
+    if not valid:
+        raise ValueError(f"Resolved Space URL must be a valid HTTPS URL: {candidate!r}")
+    return f"https://{parsed.netloc}"
+
+
 def normalize_space_url(space_id: str, host: str | None = None) -> str:
     """Build and validate a canonical HTTPS Space URL from host metadata or space_id."""
     owner, space = _split_space_id(space_id)
-    if host and host.strip():
-        raw_host = host.strip()
-        candidate = raw_host if "://" in raw_host else f"https://{raw_host}"
+    cleaned_host = (host or "").strip()
+    if cleaned_host:
+        candidate = cleaned_host if "://" in cleaned_host else f"https://{cleaned_host}"
     else:
         owner_slug = _normalize_slug(owner, "owner")
         space_slug = _normalize_slug(space, "space")
         candidate = f"https://{owner_slug}-{space_slug}.hf.space"
-    parsed = urlparse(candidate)
-    if (
-        parsed.scheme != "https"
-        or not parsed.netloc
-        or "@" in parsed.netloc
-        or any(ch.isspace() for ch in candidate)
-    ):
-        raise ValueError(f"Resolved Space URL must be a valid HTTPS URL: {candidate!r}")
-    return f"https://{parsed.netloc}"
+    return _validate_https_space_candidate(candidate)
 
 
 def _read_deploy_secrets() -> tuple[str, str]:
@@ -222,6 +230,50 @@ def _configure_space(api: Any, space_id: str, zkml_secret_key: str) -> None:
         api.add_space_variable(repo_id=space_id, key=key, value=value)
 
 
+def _head_converged(info: Any, expected_clean: str) -> bool:
+    """Return True if expected_clean is empty or info.sha is omitted/converged."""
+    if not expected_clean:
+        return True
+    repo_sha = str(getattr(info, "sha", "") or "").strip().lower()
+    return (not repo_sha) or (repo_sha == expected_clean)
+
+
+def _poll_space_info(
+    api: Any,
+    space_id: str,
+    expected_clean: str,
+    deadline_sec: float,
+    poll_interval_sec: float,
+) -> Any:
+    """Retry space_info until HEAD converges or expected_clean is empty/omitted."""
+    deadline = time.monotonic() + deadline_sec
+    last_sha = ""
+    while True:
+        try:
+            info = api.space_info(space_id)
+            if _head_converged(info, expected_clean):
+                return info
+            last_sha = str(getattr(info, "sha", "") or "").strip().lower()
+        except (http.client.HTTPException, TimeoutError, OSError):
+            if time.monotonic() >= deadline:
+                raise
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"Space repository HEAD {last_sha!r} != uploaded commit {expected_clean!r}."
+            )
+        time.sleep(poll_interval_sec)
+
+
+def _extract_space_host(info: Any) -> str | None:
+    """Extract canonical host or domain string from Space info metadata."""
+    host = getattr(info, "host", None)
+    if host:
+        return str(host)
+    runtime = getattr(info, "runtime", None)
+    domain = getattr(runtime, "domain", None) if runtime is not None else None
+    return str(domain) if domain else None
+
+
 def _resolve_live_space_url(
     api: Any,
     space_id: str,
@@ -231,28 +283,14 @@ def _resolve_live_space_url(
     poll_interval_sec: float = 2.0,
 ) -> str:
     """Poll Space info until HEAD converges (or sha is omitted) and return HTTPS URL."""
-    expected_clean = expected_revision.strip().lower()
-    deadline = time.monotonic() + deadline_sec
-    last_sha = ""
-    while True:
-        try:
-            info = api.space_info(space_id)
-            last_sha = str(getattr(info, "sha", "") or "").strip().lower()
-            if not expected_clean or not last_sha or last_sha == expected_clean:
-                break
-        except (http.client.HTTPException, TimeoutError, OSError):
-            if time.monotonic() >= deadline:
-                raise
-        if time.monotonic() >= deadline:
-            raise RuntimeError(
-                f"Space repository HEAD {last_sha!r} != uploaded commit {expected_clean!r}."
-            )
-        time.sleep(poll_interval_sec)
-    host = getattr(info, "host", None)
-    if not host:
-        runtime = getattr(info, "runtime", None)
-        host = getattr(runtime, "domain", None) if runtime is not None else None
-    return normalize_space_url(space_id, host=host)
+    info = _poll_space_info(
+        api,
+        space_id,
+        expected_revision.strip().lower(),
+        deadline_sec,
+        poll_interval_sec,
+    )
+    return normalize_space_url(space_id, host=_extract_space_host(info))
 
 
 def _https_get(url: str, *, timeout: float = 10.0) -> tuple[int, bytes]:
@@ -348,29 +386,19 @@ def _write_github_output(output_path: Path, space_url: str) -> None:
         handle.write(f"space_url={space_url}\n")
 
 
-def deploy_space(
+def _create_hf_api(token: str) -> Any:
+    """Instantiate Hub API client dynamically without importing at module load."""
+    hub_module = importlib.import_module("huggingface_hub")
+    return hub_module.HfApi(token=token)
+
+
+def _upload_staged_space(
+    api: Any,
     repo_root: Path,
     space_id: str,
-    *,
-    github_output: Path | None = None,
-    runtime_deadline_sec: float = 600.0,
-    health_deadline_sec: float = 120.0,
-    poll_interval_sec: float = 5.0,
+    deploy_release: str,
 ) -> str:
-    """Stage bundle, configure secrets/vars, upload to HF Space, and verify readiness."""
-    _split_space_id(space_id)
-    hf_token, zkml_secret_key = _read_deploy_secrets()
-    from huggingface_hub import HfApi
-
-    api = HfApi(token=hf_token)
-    _configure_space(api, space_id, zkml_secret_key)
-
-    git_sha = os.environ.get("GITHUB_SHA", "").strip().lower()
-    deploy_release = (
-        f"{git_sha[:7]}-{secrets.token_hex(2)}"
-        if len(git_sha) >= 7
-        else secrets.token_hex(6)
-    )
+    """Stage clean Space bundle, upload to Hub, and require non-empty commit OID."""
     with tempfile.TemporaryDirectory(prefix="zkml_hf_stage_") as tmp_str:
         stage_dir = stage_space_bundle(
             repo_root, Path(tmp_str) / "bundle", release_sha=deploy_release
@@ -385,6 +413,32 @@ def deploy_space(
     uploaded_revision = str(getattr(commit_info, "oid", "") or "").strip()
     if not uploaded_revision:
         raise RuntimeError("upload_folder did not return a commit revision id.")
+    return uploaded_revision
+
+
+def deploy_space(
+    repo_root: Path,
+    space_id: str,
+    *,
+    github_output: Path | None = None,
+    runtime_deadline_sec: float = 600.0,
+    health_deadline_sec: float = 120.0,
+    poll_interval_sec: float = 5.0,
+    api_factory: Callable[..., Any] | None = None,
+) -> str:
+    """Stage bundle, configure secrets/vars, upload to HF Space, and verify readiness."""
+    _split_space_id(space_id)
+    hf_token, zkml_secret_key = _read_deploy_secrets()
+    api = (api_factory or _create_hf_api)(token=hf_token)
+    _configure_space(api, space_id, zkml_secret_key)
+
+    git_sha = os.environ.get("GITHUB_SHA", "").strip().lower()
+    deploy_release = (
+        f"{git_sha[:7]}-{secrets.token_hex(2)}"
+        if len(git_sha) >= 7
+        else secrets.token_hex(6)
+    )
+    uploaded_revision = _upload_staged_space(api, repo_root, space_id, deploy_release)
 
     space_url = _resolve_live_space_url(
         api,

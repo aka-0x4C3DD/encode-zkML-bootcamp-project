@@ -219,11 +219,8 @@ class BlueskyClient:
         raise ExternalServiceError("Unable to retrieve posts from Bluesky.") from last_error
 
 
-def _filter_topic_relevant_posts(
-    posts: list[PostRecord],
-    query_plan: QueryPlan,
-) -> list[PostRecord]:
-    """Retain only posts matching normalized query tokens to avoid unrelated noise."""
+def _extract_query_terms(query_plan: QueryPlan) -> tuple[str, ...]:
+    """Extract normalized keyword and question tokens for topic filtering."""
     kw_tokens = [
         tok
         for kw in query_plan.keywords
@@ -234,16 +231,25 @@ def _filter_topic_relevant_posts(
         if len(tok) >= 2
     ]
     q_tokens = re.findall(r"[a-z0-9_]{3,}", query_plan.original_question.lower())
-    terms = tuple(dict.fromkeys([*kw_tokens, *q_tokens]))
+    return tuple(dict.fromkeys([*kw_tokens, *q_tokens]))
+
+
+def _post_matches_terms(text: str, terms: tuple[str, ...]) -> bool:
+    """Return True when post text contains a whole-word token or 4+ char substring."""
+    lower_text = text.lower()
+    words = set(re.findall(r"[a-z0-9_]+", lower_text))
+    return any((term in words) or (len(term) >= 4 and term in lower_text) for term in terms)
+
+
+def _filter_topic_relevant_posts(
+    posts: list[PostRecord],
+    query_plan: QueryPlan,
+) -> list[PostRecord]:
+    """Retain only posts matching normalized query tokens to avoid unrelated noise."""
+    terms = _extract_query_terms(query_plan)
     if not terms:
         return []
-    matched: list[PostRecord] = []
-    for post in posts:
-        lower_text = post.text.lower()
-        words = set(re.findall(r"[a-z0-9_]+", lower_text))
-        if any((term in words) or (len(term) >= 4 and term in lower_text) for term in terms):
-            matched.append(post)
-    return matched
+    return [post for post in posts if _post_matches_terms(post.text, terms)]
 
 
 def _extract_posts(response: Any) -> list[PostRecord]:

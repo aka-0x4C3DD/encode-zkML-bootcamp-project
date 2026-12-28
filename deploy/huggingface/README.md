@@ -10,7 +10,7 @@ license: unlicense
 short_description: Privacy-preserving Bluesky emotion analysis with Model2Vec, TenSEAL CKKS FHE & EZKL ZKP
 ---
 
-# zkML Bluesky Emotion Analysis (`zkml-emotion`)
+## zkML Bluesky Emotion Analysis (`zkml-emotion`)
 
 Privacy-preserving 7-class Ekman emotion analysis over public Bluesky posts combining [`minishlab/potion-base-8M`](https://huggingface.co/minishlab/potion-base-8M) static embeddings, a distilled 2-layer polynomial MLP (`256 -> 64 -> 0.125z^2 + 0.5z -> 7`), **TenSEAL CKKS FHE**, and **EZKL Halo2/KZG ZKP**.
 

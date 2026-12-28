@@ -150,38 +150,24 @@ def test_fallback_query_failure_preserves_primary_posts() -> None:
     assert [post.text for post in posts] == ["First post", "Topic primary"]
 
 
+def _make_feed_item(
+    uri: str,
+    text: str,
+    created_at: str = "2026-01-01T00:00:00Z",
+) -> SimpleNamespace:
+    """Construct a minimal ATProto FeedViewPost double."""
+    record = SimpleNamespace(text=text, created_at=created_at)
+    return SimpleNamespace(post=SimpleNamespace(uri=uri, record=record))
+
+
 def test_unauthenticated_search_outage_falls_back_to_public_whats_hot_feed() -> None:
     """Fall back to topic-filtered get_feed when unauthenticated search_posts fails."""
     fake_feed = _FakeFeed(
         fail_times=5,
         feed_posts=[
-            SimpleNamespace(
-                post=SimpleNamespace(
-                    uri="at://feed/unrelated",
-                    record=SimpleNamespace(
-                        text="Unrelated trending gardening tips",
-                        created_at="2026-01-01T00:00:00Z",
-                    ),
-                )
-            ),
-            SimpleNamespace(
-                post=SimpleNamespace(
-                    uri="at://feed/1",
-                    record=SimpleNamespace(
-                        text="Live zkml feed post",
-                        created_at="2026-01-01T00:00:00Z",
-                    ),
-                )
-            ),
-            SimpleNamespace(
-                post=SimpleNamespace(
-                    uri="at://feed/dup",
-                    record=SimpleNamespace(
-                        text="Live zkml feed post",
-                        created_at="2026-01-01T00:00:01Z",
-                    ),
-                )
-            ),
+            _make_feed_item("at://feed/unrelated", "Unrelated trending gardening tips"),
+            _make_feed_item("at://feed/1", "Live zkml feed post"),
+            _make_feed_item("at://feed/dup", "Live zkml feed post", "2026-01-01T00:00:01Z"),
         ],
     )
 
@@ -192,25 +178,18 @@ def test_unauthenticated_search_outage_falls_back_to_public_whats_hot_feed() -> 
     fake_feed.get_feed = _get_feed  # type: ignore[attr-defined]
     fake_client = SimpleNamespace(app=SimpleNamespace(bsky=SimpleNamespace(feed=fake_feed)))
     client = BlueskyClient(client_factory=lambda **_: fake_client, max_retries=0)
-
-    plan = QueryPlan(
-        original_question="privacy audit",
-        primary_query="zk-ml",
-        keywords=("zk-ml",),
-    )
+    plan = QueryPlan(original_question="privacy audit", primary_query="zk-ml", keywords=("zk-ml",))
     posts = client.search(plan, limit=5)
     assert [p.text for p in posts] == ["Live zkml feed post"]
     assert fake_feed.feed_calls and fake_feed.feed_calls[0]["limit"] == 100
 
     with pytest.raises(ExternalServiceError):
-        client.search(
-            QueryPlan(
-                original_question="quantum entanglement",
-                primary_query="quantum",
-                keywords=("quantum",),
-            ),
-            limit=5,
+        bad_plan = QueryPlan(
+            original_question="quantum entanglement",
+            primary_query="quantum",
+            keywords=("quantum",),
         )
+        client.search(bad_plan, limit=5)
 
 
 def test_authenticated_search_outage_does_not_use_public_feed_fallback() -> None:

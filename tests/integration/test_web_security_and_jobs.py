@@ -330,11 +330,8 @@ def test_cli_serve_does_not_eagerly_construct_service(
     assert seen_calls == [("127.0.0.1", 5055, False)]
 
 
-def test_sync_ui_mode_and_server_bluesky_credential_fallback(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Serve sync HTTP 200 results in sync_ui mode and gate operator credential fallback."""
+def _make_sync_ui_context(tmp_path: Path):
+    """Create sync_ui Flask test client, spy fetcher, config, service, and CSRF token."""
 
     class _CredSpyFetcher(FakePostFetcher):
         def __init__(self) -> None:
@@ -363,10 +360,13 @@ def test_sync_ui_mode_and_server_bluesky_credential_fallback(
     svc = AnalysisService(settings=cfg, classifier=FakeEmotionClassifier(spec), fetcher=spy_fetcher)
     svc.prepare_backend("fhe")
     client = create_app(settings=cfg, service=svc).test_client()
+    return cfg, svc, spy_fetcher, client
 
-    health_json = client.get("/health").get_json()
-    assert health_json["release"] == "abcdef123456"
 
+def test_sync_ui_mode_and_server_bluesky_credential_fallback(tmp_path: Path) -> None:
+    """Serve sync HTTP 200 results in sync_ui mode and gate operator credential fallback."""
+    cfg, _, spy_fetcher, client = _make_sync_ui_context(tmp_path)
+    assert client.get("/health").get_json()["release"] == "abcdef123456"
     html = client.get("/").get_data(as_text=True)
     assert '<meta name="zkml-sync-ui" content="true">' in html
     tok = extract_csrf_token(html)
@@ -411,6 +411,15 @@ def test_sync_ui_mode_and_server_bluesky_credential_fallback(
     ]
     assert "fallback-app-password" not in repr(cfg)
 
+
+def test_sync_ui_mode_maps_domain_errors_and_empty_results(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify sync_ui mode handles empty fallback creds, domain errors, and 0-post 404."""
+    cfg, svc, spy_fetcher, client = _make_sync_ui_context(tmp_path)
+    tok = extract_csrf_token(client.get("/").get_data(as_text=True))
+    cfg.allow_operator_bluesky_fallback = True
     cfg.bluesky_app_password = ""
     client.post(
         "/api/v1/analyze",

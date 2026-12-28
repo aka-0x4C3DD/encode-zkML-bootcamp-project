@@ -8,7 +8,7 @@ import subprocess  # nosec B404 - invokes bash entrypoint with controlled PATH s
 from pathlib import Path
 
 import pytest
-from flask import jsonify, request
+from flask import Flask, jsonify, request
 from pydantic import ValidationError as PydanticValidationError
 from werkzeug.middleware.proxy_fix import ProxyFix
 
@@ -40,6 +40,65 @@ def _make_offline_service(tmp_path: Path, cfg: Settings) -> AnalysisService:
     return svc
 
 
+def _write_executable_shim(path: Path, script_body: str) -> None:
+    """Write a UTF-8 script and mark it executable."""
+    path.write_text(script_body, encoding="utf-8")
+    path.chmod(0o755)
+
+
+def _zkml_shim_source(
+    log_path: Path,
+    state_dir: Path,
+    fail_primary_prepare: bool,
+    fail_prewarm_csv: str,
+) -> str:
+    """Render minimal Python shim source simulating zkml-emotion CLI commands."""
+    return f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args, log_path, state_dir = sys.argv[1:], Path({str(log_path)!r}), Path({str(state_dir)!r})
+fail_primary = {fail_primary_prepare!r}
+fail_prewarm = {{b for b in {fail_prewarm_csv!r}.split(",") if b}}
+runtime_dir = Path(os.environ["ZKML_RUNTIME_DIR"])
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{
+        "cmd": "zkml-emotion", "args": args, "runtime_dir": str(runtime_dir),
+        "hf_home": os.environ.get("HF_HOME"), "xdg_cache_home": os.environ.get("XDG_CACHE_HOME"),
+    }}) + "\\n")
+subcmd = args[0] if args else ""
+primary = os.environ.get("ZKML_PRIVACY_BACKEND", "fhe")
+backend = args[args.index("--backend") + 1] if "--backend" in args else primary
+marker = state_dir / f"prepared_{{backend}}"
+if subcmd == "export-model":
+    (runtime_dir / "models").mkdir(parents=True, exist_ok=True)
+    (runtime_dir / "models" / "emotion_head.onnx").write_bytes(b"onnx")
+elif subcmd == "prepare-backend":
+    if "--check" in args:
+        primary_ok = backend == primary and (state_dir / "prepared_primary").exists()
+        sys.exit(0 if (primary_ok or marker.exists()) else 1)
+    if backend == primary and fail_primary:
+        sys.stderr.write("simulated primary prepare failure\\n"); sys.exit(3)
+    if backend in fail_prewarm:
+        sys.stderr.write(f"simulated transient CDN error for {{backend}}\\n"); sys.exit(4)
+    marker.write_text("1", encoding="utf-8")
+    if backend == primary:
+        (state_dir / "prepared_primary").write_text("1", encoding="utf-8")
+"""
+
+
+def _gunicorn_shim_source(log_path: Path) -> str:
+    """Render minimal Python shim source recording gunicorn invocations."""
+    return f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+with Path({str(log_path)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{
+        "cmd": "gunicorn", "args": sys.argv[1:], "runtime_dir": os.environ.get("ZKML_RUNTIME_DIR"),
+        "hf_home": os.environ.get("HF_HOME"), "xdg_cache_home": os.environ.get("XDG_CACHE_HOME"),
+    }}) + "\\n")
+"""
+
+
 def _install_entrypoint_shims(
     tmp_path: Path,
     *,
@@ -49,94 +108,17 @@ def _install_entrypoint_shims(
 ) -> tuple[Path, Path]:
     """Create executable zkml-emotion and gunicorn shims in tmp_path/bin."""
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    log_path = tmp_path / "shim_calls.jsonl"
     state_dir = tmp_path / "shim_state"
+    log_path = tmp_path / "shim_calls.jsonl"
+    bin_dir.mkdir(parents=True, exist_ok=True)
     state_dir.mkdir(parents=True, exist_ok=True)
     if initially_prepared:
         (state_dir / "prepared_primary").write_text("1", encoding="utf-8")
-
-    fail_prewarm_csv = ",".join(fail_prewarm_backends)
-    zkml_shim = bin_dir / "zkml-emotion"
-    zkml_shim.write_text(
-        f"""#!/usr/bin/env python3
-import json
-import os
-import sys
-from pathlib import Path
-
-args = sys.argv[1:]
-log_path = Path({str(log_path)!r})
-state_dir = Path({str(state_dir)!r})
-fail_primary = {fail_primary_prepare!r}
-fail_prewarm = {{b for b in {fail_prewarm_csv!r}.split(",") if b}}
-runtime_dir = Path(os.environ["ZKML_RUNTIME_DIR"])
-
-with log_path.open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps({{
-        "cmd": "zkml-emotion",
-        "args": args,
-        "runtime_dir": str(runtime_dir),
-        "hf_home": os.environ.get("HF_HOME"),
-        "xdg_cache_home": os.environ.get("XDG_CACHE_HOME"),
-    }}) + "\\n")
-
-subcmd = args[0] if args else ""
-backend = os.environ.get("ZKML_PRIVACY_BACKEND", "fhe")
-if "--backend" in args:
-    backend = args[args.index("--backend") + 1]
-primary = os.environ.get("ZKML_PRIVACY_BACKEND", "fhe")
-marker = state_dir / f"prepared_{{backend}}"
-
-if subcmd == "export-model":
-    models_dir = runtime_dir / "models"
-    models_dir.mkdir(parents=True, exist_ok=True)
-    (models_dir / "emotion_head.onnx").write_bytes(b"onnx")
-    sys.exit(0)
-
-if subcmd == "prepare-backend":
-    if "--check" in args:
-        if backend == primary and (state_dir / "prepared_primary").exists():
-            sys.exit(0)
-        sys.exit(0 if marker.exists() else 1)
-    if backend == primary and fail_primary:
-        sys.stderr.write("simulated primary prepare failure\\n")
-        sys.exit(3)
-    if backend in fail_prewarm:
-        sys.stderr.write(f"simulated transient CDN error for {{backend}}\\n")
-        sys.exit(4)
-    marker.write_text("1", encoding="utf-8")
-    if backend == primary:
-        (state_dir / "prepared_primary").write_text("1", encoding="utf-8")
-    sys.exit(0)
-
-sys.exit(0)
-""",
-        encoding="utf-8",
+    zkml_src = _zkml_shim_source(
+        log_path, state_dir, fail_primary_prepare, ",".join(fail_prewarm_backends)
     )
-    zkml_shim.chmod(0o755)
-
-    gunicorn_shim = bin_dir / "gunicorn"
-    gunicorn_shim.write_text(
-        f"""#!/usr/bin/env python3
-import json
-import os
-import sys
-from pathlib import Path
-
-log_path = Path({str(log_path)!r})
-with log_path.open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps({{
-        "cmd": "gunicorn",
-        "args": sys.argv[1:],
-        "runtime_dir": os.environ.get("ZKML_RUNTIME_DIR"),
-        "hf_home": os.environ.get("HF_HOME"),
-        "xdg_cache_home": os.environ.get("XDG_CACHE_HOME"),
-    }}) + "\\n")
-""",
-        encoding="utf-8",
-    )
-    gunicorn_shim.chmod(0o755)
+    _write_executable_shim(bin_dir / "zkml-emotion", zkml_src)
+    _write_executable_shim(bin_dir / "gunicorn", _gunicorn_shim_source(log_path))
     return bin_dir, log_path
 
 
@@ -268,6 +250,19 @@ def test_create_app_default_security_and_proxy_headers_disabled(tmp_path: Path) 
     assert probe.get_json() == {"remote_addr": "10.0.0.2", "is_secure": False}
 
 
+def _attach_proxy_probe_route(app: Flask) -> None:
+    """Register temporary route echoing ProxyFix-derived request attributes."""
+
+    @app.route("/_test_proxy_probe")
+    def _probe():
+        return jsonify({
+            "remote_addr": request.remote_addr,
+            "is_secure": request.is_secure,
+            "scheme": request.scheme,
+            "host": request.host,
+        })
+
+
 def test_create_app_with_proxy_fix_and_production_embed_origin(tmp_path: Path) -> None:
     """Verify ProxyFix extraction and SameSite=None/frame-ancestors when embed origin is set."""
     cfg = Settings(
@@ -282,57 +277,35 @@ def test_create_app_with_proxy_fix_and_production_embed_origin(tmp_path: Path) -
     )
     app = create_app(settings=cfg, service=_make_offline_service(tmp_path, cfg))
     assert isinstance(app.wsgi_app, ProxyFix)
-    assert app.config["SESSION_COOKIE_SAMESITE"] == "None"
-    assert app.config["SESSION_COOKIE_SECURE"] is True
-
-    @app.route("/_test_proxy_probe")
-    def _probe():
-        return jsonify(
-            {
-                "remote_addr": request.remote_addr,
-                "is_secure": request.is_secure,
-                "scheme": request.scheme,
-                "host": request.host,
-            }
-        )
+    assert app.config["SESSION_COOKIE_SAMESITE"] == "None" and app.config["SESSION_COOKIE_SECURE"]
+    _attach_proxy_probe_route(app)
 
     client = app.test_client()
-    probe = client.get(
-        "/_test_proxy_probe",
-        headers={
-            "X-Forwarded-For": "203.0.113.42",
-            "X-Forwarded-Proto": "https",
-            "X-Forwarded-Host": "aka-0x4c3dd-zkml-emotion.hf.space",
-        },
-        environ_base={"REMOTE_ADDR": "10.0.0.2"},
-    )
-    assert probe.status_code == 200
-    assert probe.get_json() == {
+    hdrs = {
+        "X-Forwarded-For": "203.0.113.42",
+        "X-Forwarded-Proto": "https",
+        "X-Forwarded-Host": "aka-0x4c3dd-zkml-emotion.hf.space",
+    }
+    probe = client.get("/_test_proxy_probe", headers=hdrs, environ_base={"REMOTE_ADDR": "10.0.0.2"})
+    assert probe.status_code == 200 and probe.get_json() == {
         "remote_addr": "203.0.113.42",
         "is_secure": True,
         "scheme": "https",
         "host": "aka-0x4c3dd-zkml-emotion.hf.space",
     }
-
     home = client.get("/", base_url="https://aka-0x4c3dd-zkml-emotion.hf.space")
-    assert home.status_code == 200
-    assert "X-Frame-Options" not in home.headers
     csp = home.headers["Content-Security-Policy"]
-    assert "frame-ancestors 'self' https://huggingface.co" in csp
+    assert home.status_code == 200 and "X-Frame-Options" not in home.headers
+    assert "frame-ancestors 'self' https://huggingface.co" in csp and "frame-ancestors" in csp
     assert "frame-ancestors 'none'" not in csp
-
-    csrf_token = extract_csrf_token(home.get_data(as_text=True))
-    set_cookies = home.headers.getlist("Set-Cookie")
-    assert any("SameSite=None" in cookie and "Secure" in cookie for cookie in set_cookies)
-
+    assert any("SameSite=None" in c and "Secure" in c for c in home.headers.getlist("Set-Cookie"))
+    csrf = extract_csrf_token(home.get_data(as_text=True))
+    auth_hdrs = {"X-CSRFToken": csrf, "Referer": "https://aka-0x4c3dd-zkml-emotion.hf.space/"}
     auth_resp = client.post(
         "/api/v1/auth/test",
         base_url="https://aka-0x4c3dd-zkml-emotion.hf.space",
         json={"username": "alice.bsky.social", "password": "app-password-demo"},
-        headers={
-            "X-CSRFToken": csrf_token,
-            "Referer": "https://aka-0x4c3dd-zkml-emotion.hf.space/",
-        },
+        headers=auth_hdrs,
     )
     assert auth_resp.status_code == 200, auth_resp.get_json()
 
