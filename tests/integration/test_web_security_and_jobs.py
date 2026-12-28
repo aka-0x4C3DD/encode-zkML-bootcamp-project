@@ -4,6 +4,7 @@ import base64
 import concurrent.futures
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -20,6 +21,12 @@ from tests.conftest import (
 )
 from zkml_emotion.cli import main as cli_main
 from zkml_emotion.config import Settings
+from zkml_emotion.domain.exceptions import (
+    AuthenticationError,
+    ExternalServiceError,
+    PrivacyBackendError,
+    ValidationError,
+)
 from zkml_emotion.domain.models import PostRecord, PrivacyMode
 from zkml_emotion.ml.head import forward_head
 from zkml_emotion.privacy.fhe_tenseal import FHEClientKeyring
@@ -323,7 +330,10 @@ def test_cli_serve_does_not_eagerly_construct_service(
     assert seen_calls == [("127.0.0.1", 5055, False)]
 
 
-def test_sync_ui_mode_and_server_bluesky_credential_fallback(tmp_path: Path) -> None:
+def test_sync_ui_mode_and_server_bluesky_credential_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Serve sync HTTP 200 results in sync_ui mode and gate operator credential fallback."""
 
     class _CredSpyFetcher(FakePostFetcher):
@@ -400,3 +410,39 @@ def test_sync_ui_mode_and_server_bluesky_credential_fallback(tmp_path: Path) -> 
         ("bot.bsky.social", "fallback-app-password"),
     ]
     assert "fallback-app-password" not in repr(cfg)
+
+    cfg.bluesky_app_password = ""
+    client.post(
+        "/api/v1/analyze",
+        json={"question": "missing fallback pw", "limit": 2},
+        headers={"X-CSRFToken": tok},
+    )
+    assert spy_fetcher.seen_credentials[-1] is None
+
+    for exc, expected_code in (
+        (ValidationError("bad"), 400),
+        (AuthenticationError("auth"), 401),
+        (ExternalServiceError("ext"), 502),
+        (PrivacyBackendError("priv"), 422),
+    ):
+
+        def _raise_err(*_args: object, _e: Exception = exc, **_kwargs: object) -> None:
+            raise _e
+
+        monkeypatch.setattr(svc, "analyze_question", _raise_err)
+        err_resp = client.post(
+            "/api/v1/analyze",
+            json={"question": "err probe", "limit": 2},
+            headers={"X-CSRFToken": tok},
+        )
+        assert err_resp.status_code == expected_code
+
+    monkeypatch.setattr(
+        svc, "analyze_question", lambda *_a, **_kw: SimpleNamespace(post_count=0, privacy={})
+    )
+    empty_resp = client.post(
+        "/api/v1/analyze",
+        json={"question": "no posts", "limit": 2},
+        headers={"X-CSRFToken": tok},
+    )
+    assert empty_resp.status_code == 404

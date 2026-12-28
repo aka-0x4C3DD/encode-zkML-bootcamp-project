@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 import re
+import secrets
 import shutil
 import sys
 import tempfile
@@ -61,6 +62,7 @@ SPACE_VARIABLES: dict[str, str] = {
 ERROR_STAGES = frozenset({"RUNTIME_ERROR", "BUILD_ERROR", "CONFIG_ERROR", "NO_APP_FILE"})
 _SPACE_ID_PART_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
+_RELEASE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._-]{6,64}$")
 
 
 def resolve_safe_dir(raw_path: Path, repo_root: Path) -> Path:
@@ -113,7 +115,22 @@ def _assert_staged_bundle_clean(stage_dir: Path) -> None:
             raise AssertionError(f"Forbidden file or directory staged: {rel_path}")
 
 
-def stage_space_bundle(repo_root: Path, out_dir: Path) -> Path:
+def _inject_dockerfile_release(dockerfile_path: Path, release_sha: str) -> None:
+    """Pin ZKML_RELEASE_SHA build arg inside the staged Space Dockerfile."""
+    cleaned = release_sha.strip()
+    if not _RELEASE_TOKEN_RE.fullmatch(cleaned):
+        raise ValueError(f"Invalid release SHA token for staged Dockerfile: {release_sha!r}")
+    content = dockerfile_path.read_text(encoding="utf-8")
+    needle = 'ARG ZKML_RELEASE_SHA=""'
+    if needle not in content:
+        raise ValueError("Staged Dockerfile missing ARG ZKML_RELEASE_SHA placeholder.")
+    dockerfile_path.write_text(
+        content.replace(needle, f'ARG ZKML_RELEASE_SHA="{cleaned}"', 1),
+        encoding="utf-8",
+    )
+
+
+def stage_space_bundle(repo_root: Path, out_dir: Path, *, release_sha: str = "") -> Path:
     """Copy minimal allowlisted Hugging Face Docker Space build context into out_dir."""
     safe_out_dir = resolve_safe_dir(out_dir, repo_root)
     _clear_directory_contents(safe_out_dir)
@@ -142,6 +159,8 @@ def stage_space_bundle(repo_root: Path, out_dir: Path) -> Path:
         safe_out_dir / "src",
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
     )
+    if release_sha.strip():
+        _inject_dockerfile_release(safe_out_dir / "Dockerfile", release_sha)
     _assert_staged_bundle_clean(safe_out_dir)
     return safe_out_dir
 
@@ -213,24 +232,37 @@ def _resolve_live_space_url(api: Any, space_id: str) -> str:
     return normalize_space_url(space_id, host=host)
 
 
+def _extract_runtime_sha(runtime: Any) -> str:
+    """Extract normalized active commit SHA reported by a Space runtime payload, if any."""
+    raw_meta = getattr(runtime, "raw", None)
+    sha_val = getattr(runtime, "sha", None) or (
+        raw_meta.get("sha") if isinstance(raw_meta, dict) else None
+    )
+    return str(sha_val or "").strip().lower()
+
+
 def _wait_for_space_running(
     api: Any,
     space_id: str,
     *,
+    expected_revision: str = "",
     deadline_sec: float = 600.0,
     poll_interval_sec: float = 5.0,
 ) -> None:
-    """Poll Hugging Face Space runtime until RUNNING or raise on error/timeout."""
+    """Poll Hugging Face Space runtime until RUNNING on the uploaded revision."""
     deadline = time.monotonic() + deadline_sec
     last_stage = "UNKNOWN"
+    target_rev = expected_revision.strip().lower()
     while time.monotonic() < deadline:
         runtime = api.get_space_runtime(space_id)
         stage = str(getattr(runtime, "stage", "UNKNOWN"))
         last_stage = stage
-        if stage == "RUNNING":
-            return
         if stage in ERROR_STAGES:
             raise RuntimeError(f"Space {space_id} entered failure stage {stage}.")
+        if stage == "RUNNING":
+            active_sha = _extract_runtime_sha(runtime)
+            if not target_rev or not active_sha or active_sha == target_rev:
+                return
         time.sleep(poll_interval_sec)
     raise TimeoutError(f"Timed out waiting for Space {space_id} to reach RUNNING ({last_stage}).")
 
@@ -254,8 +286,8 @@ def _https_get(url: str, *, timeout: float = 10.0) -> tuple[int, bytes]:
         conn.close()
 
 
-def _probe_health_once(health_url: str) -> bool:
-    """Return True if health endpoint responds HTTP 200 with JSON status == 'ready'."""
+def _probe_health_once(health_url: str, *, expected_release: str = "") -> bool:
+    """Return True if /health responds HTTP 200 ready and matches expected_release when set."""
     try:
         status, body = _https_get(health_url, timeout=10.0)
     except (http.client.HTTPException, TimeoutError, OSError):
@@ -266,20 +298,50 @@ def _probe_health_once(health_url: str) -> bool:
         payload = json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
         return False
-    return isinstance(payload, dict) and payload.get("status") == "ready"
+    if not isinstance(payload, dict) or payload.get("status") != "ready":
+        return False
+    expected_prefix = expected_release.strip().lower()[:12]
+    if expected_prefix:
+        actual_rel = str(payload.get("release", "") or "").strip().lower()
+        return actual_rel == expected_prefix
+    return True
+
+
+def _runtime_ready_for_revision(api: Any, space_id: str, target_rev: str) -> bool:
+    """Return True if runtime is RUNNING without revision mismatch, raising on error stages."""
+    runtime = api.get_space_runtime(space_id)
+    stage = str(getattr(runtime, "stage", "UNKNOWN"))
+    if stage in ERROR_STAGES:
+        raise RuntimeError(f"Space {space_id} entered failure stage {stage}.")
+    if stage != "RUNNING":
+        return False
+    active_sha = _extract_runtime_sha(runtime)
+    return not (target_rev and active_sha and active_sha != target_rev)
 
 
 def _wait_for_health_ready(
     space_url: str,
     *,
+    expected_release: str = "",
+    expected_revision: str = "",
+    api: Any = None,
+    space_id: str = "",
     deadline_sec: float = 120.0,
     poll_interval_sec: float = 5.0,
 ) -> None:
-    """Poll Space /health endpoint with bounded retry until status == 'ready'."""
+    """Poll Space /health with bounded retry until active revision is ready."""
     health_url = f"{space_url}/health"
+    target_rev = expected_revision.strip().lower()
     deadline = time.monotonic() + deadline_sec
     while time.monotonic() < deadline:
-        if _probe_health_once(health_url):
+        if (
+            api is not None
+            and space_id
+            and not _runtime_ready_for_revision(api, space_id, target_rev)
+        ):
+            time.sleep(poll_interval_sec)
+            continue
+        if _probe_health_once(health_url, expected_release=expected_release):
             return
         time.sleep(poll_interval_sec)
     raise TimeoutError(f"Timed out waiting for {health_url} to return HTTP 200 ready.")
@@ -319,26 +381,40 @@ def deploy_space(
     api = HfApi(token=hf_token)
     _configure_space(api, space_id, zkml_secret_key)
 
+    git_sha = os.environ.get("GITHUB_SHA", "").strip().lower()
+    deploy_release = (
+        f"{git_sha[:7]}-{secrets.token_hex(2)}"
+        if len(git_sha) >= 7
+        else secrets.token_hex(6)
+    )
     with tempfile.TemporaryDirectory(prefix="zkml_hf_stage_") as tmp_str:
-        stage_dir = stage_space_bundle(repo_root, Path(tmp_str) / "bundle")
-        api.upload_folder(
+        stage_dir = stage_space_bundle(
+            repo_root, Path(tmp_str) / "bundle", release_sha=deploy_release
+        )
+        commit_info = api.upload_folder(
             folder_path=str(stage_dir),
             repo_id=space_id,
             repo_type="space",
             commit_message="Deploy zkml-emotion Docker Space",
             delete_patterns=["*"],
         )
+    uploaded_revision = str(getattr(commit_info, "oid", "") or "").strip()
 
     space_url = _resolve_live_space_url(api, space_id)
     _wait_for_space_running(
         api,
         space_id,
+        expected_revision=uploaded_revision,
         deadline_sec=runtime_deadline_sec,
         poll_interval_sec=poll_interval_sec,
     )
     _wait_for_health_ready(
         space_url,
-        deadline_sec=health_deadline_sec,
+        expected_release=deploy_release,
+        expected_revision=uploaded_revision,
+        api=api,
+        space_id=space_id,
+        deadline_sec=max(runtime_deadline_sec, health_deadline_sec),
         poll_interval_sec=poll_interval_sec,
     )
     _verify_root_ok(space_url)

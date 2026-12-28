@@ -64,7 +64,7 @@ def _trigger_deploy_hook(hook_url: str) -> None:
 
 
 def _release_matches(actual: object, expected_sha: str) -> bool:
-    """Return True when /health release matches exact tag (>=6 chars) or 12+ char SHA prefix."""
+    """Return True when /health release equals expected or shares a >=7 char SHA prefix."""
     if not isinstance(actual, str):
         return False
     norm_actual = actual.strip().lower()
@@ -73,7 +73,7 @@ def _release_matches(actual: object, expected_sha: str) -> bool:
         return False
     if norm_actual == norm_expected:
         return True
-    if len(norm_actual) < 12 or len(norm_expected) < 12:
+    if len(norm_actual) < 7 or len(norm_expected) < 7:
         return False
     shorter, longer = sorted((norm_actual, norm_expected), key=len)
     return longer.startswith(shorter)
@@ -128,10 +128,16 @@ def _resolve_safe_output_path(raw_path: str) -> Path:
     full_input = raw_input if raw_input.is_absolute() else Path.cwd() / raw_input
     curr = full_input
     while True:
-        if curr.is_symlink():
-            raise ValueError("Refusing symlinked github-output path.")
         if curr in raw_allowed or curr in allowed_roots or curr.parent == curr:
             break
+        resolved_curr = curr.resolve()
+        if resolved_curr in allowed_roots or not any(
+            resolved_curr == root or resolved_curr.is_relative_to(root)
+            for root in allowed_roots
+        ):
+            break
+        if curr.is_symlink():
+            raise ValueError("Refusing symlinked github-output path.")
         curr = curr.parent
 
     candidate = full_input.resolve()

@@ -8,7 +8,9 @@ import re
 import shutil
 import stat
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlparse
 
@@ -35,12 +37,17 @@ class _FakeResponse:
         return self._body
 
 
+_ScriptEntry = tuple[int, bytes] | Callable[[], tuple[int, bytes]]
+
+
 class _FakeHTTPSConnectionFactory:
     """Callable HTTPSConnection mock recording requests and yielding scripted responses."""
 
-    def __init__(self, script: dict[str, list[tuple[int, bytes]]]) -> None:
-        """Initialize per-path FIFO queues of (status, body) responses."""
-        self.script = {path: list(items) for path, items in script.items()}
+    def __init__(self, script: dict[str, list[_ScriptEntry]]) -> None:
+        """Initialize per-path FIFO queues of (status, body) entries or callables."""
+        self.script: dict[str, list[_ScriptEntry]] = {
+            path: list(items) for path, items in script.items()
+        }
         self.requests: list[tuple[str, int, str, str]] = []
 
     def __call__(self, host: str, port: int = 443, timeout: float = 10.0) -> _FakeHTTPSConnection:
@@ -68,7 +75,8 @@ class _FakeHTTPSConnection:
     def getresponse(self) -> _FakeResponse:
         """Pop the next scripted response for the requested path."""
         queue = self._factory.script[self._last_path]
-        status, body = queue.pop(0) if len(queue) > 1 else queue[0]
+        entry = queue.pop(0) if len(queue) > 1 else queue[0]
+        status, body = entry() if callable(entry) else entry
         return _FakeResponse(status, body)
 
     def close(self) -> None:
@@ -78,9 +86,19 @@ class _FakeHTTPSConnection:
 class _FakeHfApi:
     """In-memory Hugging Face HfApi double with zero network calls."""
 
-    def __init__(self, stages: list[str], host: str | None = None) -> None:
-        """Initialize scripted runtime stages and optional Space host override."""
+    def __init__(
+        self,
+        stages: list[str],
+        host: str | None = None,
+        *,
+        runtime_shas: list[str] | None = None,
+        upload_oid: str = "revnew123456",
+    ) -> None:
+        """Initialize scripted runtime stages, revisions, and optional Space host override."""
         self.stages = list(stages)
+        self.runtime_shas = list(runtime_shas or [])
+        self.upload_oid = upload_oid
+        self.last_release_sha = ""
         self.host = host
         self.created_repos: list[dict[str, Any]] = []
         self.secrets: list[tuple[str, str, str]] = []
@@ -105,14 +123,18 @@ class _FakeHfApi:
         """Record Space variable assignment."""
         self.variables.append((repo_id, key, value))
 
-    def upload_folder(self, **kwargs: Any) -> None:
-        """Record folder upload parameters and staged file list."""
+    def upload_folder(self, **kwargs: Any) -> Any:
+        """Record folder upload parameters, release tag, and return CommitInfo-like object."""
+        dockerfile_text = (Path(kwargs["folder_path"]) / "Dockerfile").read_text(encoding="utf-8")
+        match = re.search(r'ARG ZKML_RELEASE_SHA="([^"]*)"', dockerfile_text)
+        self.last_release_sha = match.group(1) if match else ""
         staged_files = sorted(
             str(p.relative_to(kwargs["folder_path"]))
             for p in Path(kwargs["folder_path"]).rglob("*")
             if p.is_file()
         )
         self.uploads.append({**kwargs, "staged_files": staged_files})
+        return SimpleNamespace(oid=self.upload_oid)
 
     def space_info(self, space_id: str) -> Any:
         """Return Space metadata namespace with optional host."""
@@ -120,10 +142,15 @@ class _FakeHfApi:
         return type("SpaceInfo", (), {"host": self.host, "runtime": None})()
 
     def get_space_runtime(self, space_id: str) -> Any:
-        """Pop the next scripted runtime stage."""
+        """Pop the next scripted runtime stage and optional raw SHA."""
         del space_id
         stage = self.stages.pop(0) if len(self.stages) > 1 else self.stages[0]
-        return type("SpaceRuntime", (), {"stage": stage})()
+        raw_sha = (
+            self.runtime_shas.pop(0)
+            if len(self.runtime_shas) > 1
+            else (self.runtime_shas[0] if self.runtime_shas else "")
+        )
+        return type("SpaceRuntime", (), {"stage": stage, "raw": {"sha": raw_sha}})()
 
 
 def test_hf_space_stage_copies_allowlist_and_blocks_escapes(tmp_path: Path) -> None:
@@ -228,12 +255,21 @@ def test_hf_space_deploy_configures_space_retries_health_and_writes_output(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify deploy configures vars/secrets, retries /health 503->200, and writes output."""
-    fake_api = _FakeHfApi(stages=["BUILDING", "RUNNING"])
+    fake_api = _FakeHfApi(
+        stages=["BUILDING", "RUNNING"],
+        runtime_shas=["rev-old", "revnew123456"],
+        upload_oid="revnew123456",
+    )
     fake_http = _FakeHTTPSConnectionFactory(
         {
             "/health": [
                 (503, json.dumps({"status": "unprepared"}).encode("utf-8")),
-                (200, json.dumps({"status": "ready"}).encode("utf-8")),
+                lambda: (
+                    200,
+                    json.dumps(
+                        {"status": "ready", "release": fake_api.last_release_sha}
+                    ).encode("utf-8"),
+                ),
             ],
             "/": [(200, b"<html>ok</html>")],
         }
@@ -272,6 +308,51 @@ def test_hf_space_deploy_configures_space_retries_health_and_writes_output(
     assert fake_api.uploads[0]["delete_patterns"] == ["*"]
     assert "README.md" in fake_api.uploads[0]["staged_files"]
     assert [req[3] for req in fake_http.requests] == ["/health", "/health", "/"]
+
+
+def test_hf_space_deploy_waits_for_new_revision_and_rejects_stale_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ignore stale RUNNING health probes and abort if the new revision fails to build."""
+    monkeypatch.setenv("HF_TOKEN", "hf_test_token_value")
+    monkeypatch.setenv("ZKML_SECRET_KEY", "prod-secret-" + "k" * 32)
+    monkeypatch.setenv("GITHUB_SHA", "deadbeef1234567890")
+    monkeypatch.setattr(hf_space.time, "sleep", lambda _s: None)
+
+    api_stale = _FakeHfApi(stages=["RUNNING", "BUILDING", "RUNNING"])
+    http_stale = _FakeHTTPSConnectionFactory(
+        {
+            "/health": [
+                (200, json.dumps({"status": "ready", "release": "000000000000"}).encode("utf-8")),
+                lambda: (
+                    200,
+                    json.dumps(
+                        {"status": "ready", "release": api_stale.last_release_sha[:12]}
+                    ).encode("utf-8"),
+                ),
+            ],
+            "/": [(200, b"<html>ok</html>")],
+        }
+    )
+    monkeypatch.setattr(huggingface_hub, "HfApi", api_stale)
+    monkeypatch.setattr(hf_space.http.client, "HTTPSConnection", http_stale)
+    assert hf_space.deploy_space(REPO_ROOT, "aka-0x4C3DD/zkml-emotion") == (
+        "https://aka-0x4c3dd-zkml-emotion.hf.space"
+    )
+    assert [req[3] for req in http_stale.requests] == ["/health", "/health", "/"]
+
+    api_fail = _FakeHfApi(
+        stages=["RUNNING", "RUNNING", "BUILD_ERROR"],
+        runtime_shas=["rev-old", "rev-old", "revnew123456"],
+    )
+    monkeypatch.setattr(huggingface_hub, "HfApi", api_fail)
+    with pytest.raises(RuntimeError, match="BUILD_ERROR"):
+        hf_space.deploy_space(
+            REPO_ROOT,
+            "aka-0x4C3DD/zkml-emotion",
+            runtime_deadline_sec=30.0,
+            poll_interval_sec=0.0,
+        )
 
 
 def test_hf_space_deploy_fails_fast_on_build_error_stage(
@@ -482,8 +563,18 @@ def test_verify_live_deployment_polls_health_checks_headers_and_triggers_hook(
     with pytest.raises(ValueError, match="parent traversal"):
         verify_live_deployment._resolve_safe_output_path(str(real_dir / ".." / "out.txt"))
     assert verify_live_deployment._release_matches("v1.2.3", "v1.2.3")
-    assert not verify_live_deployment._release_matches("abcdef1", "abcdef123456")
+    assert verify_live_deployment._release_matches("abcdef1", "abcdef123456")
+    assert not verify_live_deployment._release_matches("abcdef", "abcdef123456")
     assert not verify_live_deployment._release_matches("abcdef123456", "a")
+    real_runner = tmp_path / "real_runner"
+    real_runner.mkdir()
+    alias_runner = tmp_path / "alias_runner"
+    alias_runner.symlink_to(real_runner)
+    monkeypatch.setenv("RUNNER_TEMP", str(real_runner))
+    alias_out = alias_runner / "nested" / "out.txt"
+    assert verify_live_deployment._resolve_safe_output_path(str(alias_out)) == (
+        real_runner / "nested" / "out.txt"
+    ).resolve()
     assert verify_live_deployment.main(["--app-url", "http://insecure.invalid"]) == 2
 
 
