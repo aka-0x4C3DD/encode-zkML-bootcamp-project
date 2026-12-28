@@ -16,7 +16,7 @@ When reviewing pull requests in `aka-0x4C3DD/encode-zkML-bootcamp-project`, enfo
 
 ## Web Security, Path Containment & Model Pinning
 
-- Require `CSRFProtect`, strict `Content-Security-Policy` (`frame-ancestors 'none'`, `base-uri 'self'`, `form-action 'self'`), `HttpOnly`/`SameSite=Lax` cookies, rate limiting, and `Settings.validate_security()` in `src/zkml_emotion/web/__init__.py` and `src/zkml_emotion/config.py`.
+- Require `CSRFProtect`, strict `Content-Security-Policy` (default `frame-ancestors 'none'` + `X-Frame-Options: DENY`, `base-uri 'self'`, `form-action 'self'`, permitting `frame-ancestors 'self' <origin>` only when `ZKML_ALLOW_EMBED_ORIGIN` is set to a validated HTTPS origin), `HttpOnly` cookies (`SameSite=Lax` by default, or `SameSite=None` with `SESSION_COOKIE_SECURE=True` only when `ZKML_ALLOW_EMBED_ORIGIN` is set), rate limiting, and `Settings.validate_security()` in `src/zkml_emotion/web/__init__.py` and `src/zkml_emotion/config.py`.
 - Require `.textContent`-only DOM updates (zero `innerHTML` or unescaped HTML interpolation) in `src/zkml_emotion/web/static/js/app.js`.
 - Enforce `io_safe.py` (`write_text_artifact` / `write_json_artifact`) `os.path.realpath` and `os.path.commonpath` containment on generated artifacts, and pin Hugging Face `from_pretrained()` calls with explicit `revision=` commit SHAs.
 

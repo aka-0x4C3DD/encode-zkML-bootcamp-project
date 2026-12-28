@@ -22,6 +22,8 @@
 
 `zkml-emotion` (`v1.0.0`) fetches and semantically reranks public Bluesky posts for a user question, encodes text into fixed-width vectors, and executes 7-class Ekman emotion classification (`anger`, `disgust`, `fear`, `joy`, `neutral`, `sadness`, `surprise`) across four explicit privacy modes: **TenSEAL CKKS FHE** (`fhe`), **EZKL Halo2/KZG ZKP** (`zkp`), **Plaintext baseline** (`plaintext`), and **Mock ZK** (`mock_zk`).
 
+- **Live Deployments:** [GitHub Pages Showcase](https://aka-0x4c3dd.github.io/encode-zkML-bootcamp-project/) · [GitHub Environments & Deployments](https://github.com/aka-0x4C3DD/encode-zkML-bootcamp-project/deployments) (`leapcell-hobby` & `github-pages`)
+
 > [!IMPORTANT]
 > **Honest Cryptographic & Privacy Boundaries**
 >
@@ -384,11 +386,15 @@ cp .env.example .env
 | `ZKML_FLASK_PORT` | `int` | `5000` | `1..65535`. |
 | `ZKML_FLASK_DEBUG` | `bool` | `false` | Forbidden (`ConfigurationError`) when `ZKML_ENV=production`. |
 | `ZKML_SESSION_COOKIE_SECURE` | `bool` | `false` | Auto-enabled when `ZKML_ENV=production`. |
+| `ZKML_TRUST_PROXY_HEADERS` | `bool` | `false` | Enables single-hop `ProxyFix` behind TLS reverse proxies (e.g., Leapcell/Nginx). |
+| `ZKML_ALLOW_EMBED_ORIGIN` | `str \| None` | `None` | Optional HTTPS `frame-ancestors` origin (`SameSite=None`, requires secure cookies). |
+| `ZKML_SYNC_UI` | `bool` | `false` | Routes UI `/api/v1/analyze` via `?wait=true` for serverless hosts without background threads. |
 | `ZKML_RATE_LIMIT_ENABLED` | `bool` | `true` | Toggles `Flask-Limiter` enforcement. |
 | `ZKML_JOB_WORKERS` | `int` | `2` | `1..8` `JobRunner` worker threads. |
 | `ZKML_MAX_QUEUED_JOBS` | `int` | `16` | `1..128` pending jobs before returning `429`. |
 | `ZKML_JOB_TTL_SEC` | `int` | `900` | `30..86400` seconds before finished jobs expire. |
-| `ZKML_BLUESKY_APP_PASSWORD` | `str` | `""` | Read by `zkml-emotion analyze` (never accepted via `--password`). |
+| `ZKML_BLUESKY_USERNAME` | `str` | `""` | Optional Bluesky handle fallback for unauthenticated web requests. |
+| `ZKML_BLUESKY_APP_PASSWORD` | `str` | `""` | App password fallback for CLI/web requests (never accepted via `--password` CLI flag). |
 
 </details>
 
@@ -436,7 +442,8 @@ node --check src/zkml_emotion/web/static/js/app.js
 `zkml-emotion` separates production runtime, contributor development, QA/SBOM verification, and sanitized AI agent configuration into four distinct layers (see [`docs/PACKAGING.md`](docs/PACKAGING.md) for full details and non-bundleable external requirements):
 
 - **Single-command lifecycle**: [`scripts/install.sh`](scripts/install.sh) (`--mode runtime|dev|wheel`, `--init-env`, `--update`, `--uninstall`, `--dry-run`)
-- **Production container & compose**: [`Dockerfile`](Dockerfile) + [`compose.yaml`](compose.yaml) (read-only rootfs, non-root `10001`, named `zkml_artifacts` volume)
+- **Production container & compose**: [`Dockerfile`](Dockerfile) (optional `PREBAKE_PUBLIC_ARTIFACTS=1` pre-seeding for serverless `/tmp` hosts) + [`compose.yaml`](compose.yaml) (read-only rootfs, non-root `10001`, named `zkml_artifacts` volume)
+- **Live deployments & GitHub Environments**: [`deploy-leapcell.yml`](.github/workflows/deploy-leapcell.yml) + [`scripts/verify_live_deployment.py`](scripts/verify_live_deployment.py) (`leapcell-hobby`) and [`deploy-pages.yml`](.github/workflows/deploy-pages.yml) + [`scripts/build_pages.py`](scripts/build_pages.py) (`github-pages`, with paused manual [`scripts/hf_space.py`](scripts/hf_space.py))
 - **Development environment**: [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json), [`.devcontainer/Dockerfile.dev`](.devcontainer/Dockerfile.dev), and [`compose.dev.yml`](compose.dev.yml)
 - **SBOM, checksums & clean-env QA**: [`scripts/generate_sbom.py`](scripts/generate_sbom.py) (CycloneDX 1.5, SPDX 2.3, `SHA256SUMS`) and [`scripts/verify_packaging.py`](scripts/verify_packaging.py)
 - **Sanitized AI agent templates**: [`.agents/templates/README.md`](.agents/templates/README.md) (zero secrets, tokens, or private history)
