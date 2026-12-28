@@ -324,7 +324,7 @@ def test_cli_serve_does_not_eagerly_construct_service(
 
 
 def test_sync_ui_mode_and_server_bluesky_credential_fallback(tmp_path: Path) -> None:
-    """Serve sync HTTP 200 results in sync_ui mode and apply fallback Bluesky credentials."""
+    """Serve sync HTTP 200 results in sync_ui mode and gate operator credential fallback."""
 
     class _CredSpyFetcher(FakePostFetcher):
         def __init__(self) -> None:
@@ -343,8 +343,10 @@ def test_sync_ui_mode_and_server_bluesky_credential_fallback(tmp_path: Path) -> 
         runtime_dir=tmp_path / "rt",
         privacy_backend="fhe",
         sync_ui=True,
+        release_sha="abcdef123456",
         bluesky_username="bot.bsky.social",
         bluesky_app_password="fallback-app-password",  # noqa: S106  # nosec B106
+        allow_operator_bluesky_fallback=False,
         rate_limit_enabled=False,
         min_similarity=-1.0,
     )
@@ -352,17 +354,37 @@ def test_sync_ui_mode_and_server_bluesky_credential_fallback(tmp_path: Path) -> 
     svc.prepare_backend("fhe")
     client = create_app(settings=cfg, service=svc).test_client()
 
+    health_json = client.get("/health").get_json()
+    assert health_json["release"] == "abcdef123456"
+
     html = client.get("/").get_data(as_text=True)
     assert '<meta name="zkml-sync-ui" content="true">' in html
-    resp = client.post(
+    tok = extract_csrf_token(html)
+
+    resp_default = client.post(
         "/api/v1/analyze",
         json={"question": "ethereum zkml", "limit": 2, "privacy_backend": "fhe"},
-        headers={"X-CSRFToken": extract_csrf_token(html)},
+        headers={"X-CSRFToken": tok},
     )
-    assert resp.status_code == 200
-    body = resp.get_json()
-    assert body["privacy"]["mode"] == "fhe"
-    assert body["privacy"]["verified"] is True
+    assert resp_default.status_code == 200
+    body = resp_default.get_json()
+    assert body["privacy"]["mode"] == "fhe" and body["privacy"]["verified"] is True
     assert "job_id" not in body
-    assert spy_fetcher.seen_credentials == [("bot.bsky.social", "fallback-app-password")]
+
+    cfg.allow_operator_bluesky_fallback = True
+    client.post(
+        "/api/v1/analyze",
+        json={"question": "partial user", "limit": 2, "username": "only.user"},
+        headers={"X-CSRFToken": tok},
+    )
+    client.post(
+        "/api/v1/analyze",
+        json={"question": "anon opt-in", "limit": 2},
+        headers={"X-CSRFToken": tok},
+    )
+    assert spy_fetcher.seen_credentials == [
+        None,
+        None,
+        ("bot.bsky.social", "fallback-app-password"),
+    ]
     assert "fallback-app-password" not in repr(cfg)

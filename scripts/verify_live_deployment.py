@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlparse
@@ -23,7 +24,8 @@ def validate_https_endpoint(raw_url: str, label: str = "app-url") -> str:
         or "@" in parsed.netloc
         or any(ch.isspace() for ch in cleaned)
     ):
-        raise ValueError(f"{label} must be an HTTPS URL without credentials: {raw_url!r}")
+        shown = "<redacted>" if label == "hook-url" else repr(raw_url)
+        raise ValueError(f"{label} must be an HTTPS URL without credentials: {shown}")
     return cleaned
 
 
@@ -61,8 +63,22 @@ def _trigger_deploy_hook(hook_url: str) -> None:
         raise RuntimeError(f"Deploy webhook returned HTTP {status}.")
 
 
-def _check_health_ready(app_url: str) -> bool:
-    """Return True if GET /health responds HTTP 200 with ready JSON status."""
+def _release_matches(actual: object, expected_sha: str) -> bool:
+    """Return True when /health release string matches expected commit SHA prefix/full."""
+    if not isinstance(actual, str) or len(actual.strip()) < 7:
+        return False
+    norm_actual = actual.strip().lower()
+    norm_expected = expected_sha.strip().lower()
+    return norm_actual.startswith(norm_expected[:7]) or norm_expected.startswith(norm_actual[:7])
+
+
+def _check_health_ready(
+    app_url: str,
+    *,
+    expected_sha: str = "",
+    require_release_match: bool = False,
+) -> bool:
+    """Return True if GET /health is ready JSON and matches expected release when provided."""
     status, _, raw = _https_request("GET", f"{app_url}/health", timeout_sec=15.0)
     if status != 200:
         return False
@@ -70,7 +86,18 @@ def _check_health_ready(app_url: str) -> bool:
         data = json.loads(raw.decode("utf-8", errors="replace"))
     except ValueError:
         return False
-    return data.get("status") == "ready" and bool(data.get("backend_prepared"))
+    if (
+        not isinstance(data, dict)
+        or data.get("status") != "ready"
+        or not data.get("backend_prepared")
+    ):
+        return False
+    clean_expected = expected_sha.strip()
+    if clean_expected:
+        actual_release = data.get("release")
+        if require_release_match or actual_release is not None:
+            return _release_matches(actual_release, clean_expected)
+    return True
 
 
 def _verify_home_headers(app_url: str) -> None:
@@ -84,28 +111,59 @@ def _verify_home_headers(app_url: str) -> None:
         raise RuntimeError("Live GET / response missing X-Content-Type-Options: nosniff.")
 
 
+def _resolve_safe_output_path(raw_path: str) -> Path:
+    """Resolve CI output file path safely inside existing file, RUNNER_TEMP, tempdir, or cwd."""
+    candidate = Path(raw_path).resolve()
+    if candidate.is_symlink():
+        raise ValueError("Refusing symlinked github-output path.")
+    allowed_roots = [Path(tempfile.gettempdir()).resolve(), Path.cwd().resolve()]
+    runner_temp = os.environ.get("RUNNER_TEMP", "").strip()
+    if runner_temp:
+        allowed_roots.append(Path(runner_temp).resolve())
+    runner_work = os.environ.get("GITHUB_WORKSPACE", "").strip()
+    if runner_work:
+        allowed_roots.append(Path(runner_work).resolve().parent)
+    if not any(candidate == root or candidate.is_relative_to(root) for root in allowed_roots):
+        raise ValueError(f"Unsafe github-output path outside allowed CI/temp roots: {candidate}")
+    return candidate
+
+
+def _write_app_url_output(raw_output_path: str, app_url: str) -> None:
+    """Write validated app_url output line into GITHUB_OUTPUT cleanly without traversal."""
+    safe_path = _resolve_safe_output_path(raw_output_path)
+    safe_path.parent.mkdir(parents=True, exist_ok=True)
+    with safe_path.open("a", encoding="utf-8") as fh:
+        fh.write(f"app_url={app_url}\n")
+
+
 def verify_live_deployment(
     raw_app_url: str,
     *,
     raw_hook_url: str = "",
-    github_output: Path | None = None,
+    expected_sha: str = "",
     deadline_sec: float = 120.0,
     poll_interval_sec: float = 5.0,
 ) -> str:
-    """Optionally trigger webhook, wait for /health ready, verify GET /, and write output."""
+    """Optionally trigger webhook, wait for ready revision, check /, and write GITHUB_OUTPUT."""
     app_url = validate_https_endpoint(raw_app_url, "app-url")
-    if raw_hook_url.strip():
+    using_hook = bool(raw_hook_url.strip())
+    if using_hook:
+        if not expected_sha.strip():
+            raise ValueError("--expected-sha is required when triggering an async deploy webhook.")
         _trigger_deploy_hook(raw_hook_url)
 
     deadline = time.monotonic() + deadline_sec
     while time.monotonic() < deadline:
         try:
-            if _check_health_ready(app_url):
+            if _check_health_ready(
+                app_url,
+                expected_sha=expected_sha,
+                require_release_match=using_hook,
+            ):
                 _verify_home_headers(app_url)
-                if github_output is not None:
-                    github_output.parent.mkdir(parents=True, exist_ok=True)
-                    with github_output.open("a", encoding="utf-8") as fh:
-                        fh.write(f"app_url={app_url}\n")
+                gh_output = os.environ.get("GITHUB_OUTPUT", "").strip()
+                if gh_output:
+                    _write_app_url_output(gh_output, app_url)
                 return app_url
         except (OSError, http.client.HTTPException):
             pass
@@ -119,7 +177,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Verify live deployment health and headers.")
     parser.add_argument("--app-url", default=os.environ.get("LIVE_APP_URL", ""))
     parser.add_argument("--hook-url", default=os.environ.get("LEAPCELL_DEPLOY_HOOK_URL", ""))
-    parser.add_argument("--github-output", type=Path, default=None)
+    parser.add_argument("--expected-sha", default=os.environ.get("EXPECTED_RELEASE_SHA", ""))
     parser.add_argument("--deadline-sec", type=float, default=120.0)
     parser.add_argument("--poll-interval-sec", type=float, default=5.0)
     return parser.parse_args(argv)
@@ -132,7 +190,7 @@ def main(argv: list[str] | None = None) -> int:
         verified_url = verify_live_deployment(
             args.app_url,
             raw_hook_url=args.hook_url,
-            github_output=args.github_output,
+            expected_sha=args.expected_sha,
             deadline_sec=args.deadline_sec,
             poll_interval_sec=args.poll_interval_sec,
         )

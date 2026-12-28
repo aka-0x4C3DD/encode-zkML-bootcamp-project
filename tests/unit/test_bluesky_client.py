@@ -151,15 +151,24 @@ def test_fallback_query_failure_preserves_primary_posts() -> None:
 
 
 def test_unauthenticated_search_outage_falls_back_to_public_whats_hot_feed() -> None:
-    """Fall back to get_feed when unauthenticated search_posts returns an error."""
+    """Fall back to topic-filtered get_feed when unauthenticated search_posts fails."""
     fake_feed = _FakeFeed(
         fail_times=5,
         feed_posts=[
             SimpleNamespace(
                 post=SimpleNamespace(
+                    uri="at://feed/unrelated",
+                    record=SimpleNamespace(
+                        text="Unrelated trending gardening tips",
+                        created_at="2026-01-01T00:00:00Z",
+                    ),
+                )
+            ),
+            SimpleNamespace(
+                post=SimpleNamespace(
                     uri="at://feed/1",
                     record=SimpleNamespace(
-                        text="Live feed post",
+                        text="Live zkml feed post",
                         created_at="2026-01-01T00:00:00Z",
                     ),
                 )
@@ -168,7 +177,7 @@ def test_unauthenticated_search_outage_falls_back_to_public_whats_hot_feed() -> 
                 post=SimpleNamespace(
                     uri="at://feed/dup",
                     record=SimpleNamespace(
-                        text="Live feed post",
+                        text="Live zkml feed post",
                         created_at="2026-01-01T00:00:01Z",
                     ),
                 )
@@ -185,9 +194,20 @@ def test_unauthenticated_search_outage_falls_back_to_public_whats_hot_feed() -> 
     fake_client = SimpleNamespace(app=SimpleNamespace(bsky=SimpleNamespace(feed=fake_feed)))
     client = BlueskyClient(client_factory=lambda **_: fake_client, max_retries=0)
 
-    posts = client.search(QueryPlan(original_question="zkml", primary_query="zkml"), limit=5)
-    assert [p.text for p in posts] == ["Live feed post"]
-    assert fake_feed.feed_calls and fake_feed.feed_calls[0]["limit"] >= 5
+    plan = QueryPlan(original_question="zkml privacy", primary_query="zkml", keywords=("zkml",))
+    posts = client.search(plan, limit=5)
+    assert [p.text for p in posts] == ["Live zkml feed post"]
+    assert fake_feed.feed_calls and fake_feed.feed_calls[0]["limit"] == 100
+
+    with pytest.raises(ExternalServiceError):
+        client.search(
+            QueryPlan(
+                original_question="quantum entanglement",
+                primary_query="quantum",
+                keywords=("quantum",),
+            ),
+            limit=5,
+        )
 
 
 def test_authenticated_search_outage_does_not_use_public_feed_fallback() -> None:

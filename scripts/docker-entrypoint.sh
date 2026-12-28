@@ -4,7 +4,7 @@ set -euo pipefail
 PORT_VAL="${PORT:-${ZKML_FLASK_PORT:-5000}}"
 
 runtime_dir="${ZKML_RUNTIME_DIR:-/app/runtime_artifacts}"
-if ! (mkdir -p "$runtime_dir" 2>/dev/null && test -w "$runtime_dir"); then
+if ! (mkdir -p "$runtime_dir" 2>/dev/null && [[ -w "$runtime_dir" ]]); then
     ZKML_RUNTIME_DIR="${TMPDIR:-/tmp}/zkml_runtime_artifacts"
     HF_HOME="${ZKML_RUNTIME_DIR}/.cache/huggingface"
     XDG_CACHE_HOME="${ZKML_RUNTIME_DIR}/.cache"
@@ -12,12 +12,14 @@ if ! (mkdir -p "$runtime_dir" 2>/dev/null && test -w "$runtime_dir"); then
 else
     ZKML_RUNTIME_DIR="$runtime_dir"
     hf_dir="${HF_HOME:-${ZKML_RUNTIME_DIR}/.cache/huggingface}"
-    if ! (mkdir -p "$hf_dir" 2>/dev/null && test -w "$hf_dir"); then
+    HF_HOME="$hf_dir"
+    if ! (mkdir -p "$hf_dir" 2>/dev/null && [[ -w "$hf_dir" ]]); then
         HF_HOME="${ZKML_RUNTIME_DIR}/.cache/huggingface"
         mkdir -p "$HF_HOME"
     fi
     xdg_dir="${XDG_CACHE_HOME:-${ZKML_RUNTIME_DIR}/.cache}"
-    if ! (mkdir -p "$xdg_dir" 2>/dev/null && test -w "$xdg_dir"); then
+    XDG_CACHE_HOME="$xdg_dir"
+    if ! (mkdir -p "$xdg_dir" 2>/dev/null && [[ -w "$xdg_dir" ]]); then
         XDG_CACHE_HOME="${ZKML_RUNTIME_DIR}/.cache"
         mkdir -p "$XDG_CACHE_HOME"
     fi

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from collections.abc import Callable
 from typing import Any, Protocol
@@ -129,7 +130,7 @@ class BlueskyClient:
                 batch = self._fetch_query_batch(client, query, target, idx == 0, bool(deduped))
             except ExternalServiceError as exc:
                 if credentials is None and not deduped:
-                    return self._fallback_public_feed(client, fetch_budget, exc)
+                    return self._fallback_public_feed(client, query_plan, fetch_budget, exc)
                 raise
             if self._append_unique_posts(batch, deduped, seen_texts, fetch_budget):
                 return deduped
@@ -141,15 +142,16 @@ class BlueskyClient:
     def _fallback_public_feed(
         self,
         client: Any,
+        query_plan: QueryPlan,
         fetch_budget: int,
         original_exc: ExternalServiceError,
     ) -> list[PostRecord]:
-        """Fall back to public Bluesky AppView whats-hot feed when searchPosts is blocked."""
+        """Fall back to topic-filtered whats-hot public feed when searchPosts fails."""
         feed_api = getattr(getattr(getattr(client, "app", None), "bsky", None), "feed", None)
         get_feed = getattr(feed_api, "get_feed", None)
         if not callable(get_feed):
             raise original_exc
-        params = {"feed": _DEFAULT_PUBLIC_FEED_URI, "limit": min(fetch_budget, 100)}
+        params = {"feed": _DEFAULT_PUBLIC_FEED_URI, "limit": 100}
         try:
             try:
                 response = get_feed(params=params, timeout=self._timeout_sec)
@@ -161,8 +163,9 @@ class BlueskyClient:
 
         raw_feed = getattr(response, "feed", None) or []
         posts = _extract_posts_from_items([getattr(entry, "post", None) for entry in raw_feed])
+        relevant = _filter_topic_relevant_posts(posts, query_plan)
         deduped: list[PostRecord] = []
-        self._append_unique_posts(posts, deduped, set(), fetch_budget)
+        self._append_unique_posts(relevant, deduped, set(), fetch_budget)
         if not deduped:
             raise original_exc
         return deduped
@@ -214,6 +217,30 @@ class BlueskyClient:
 
         logger.warning("Bluesky search_posts failed after retries for query=%r", query[:64])
         raise ExternalServiceError("Unable to retrieve posts from Bluesky.") from last_error
+
+
+def _filter_topic_relevant_posts(
+    posts: list[PostRecord],
+    query_plan: QueryPlan,
+) -> list[PostRecord]:
+    """Retain only posts matching at least one query keyword/term to avoid unrelated noise."""
+    raw_terms = [
+        term.lower()
+        for term in (
+            *query_plan.keywords,
+            *re.findall(r"[A-Za-z0-9_]{3,}", query_plan.original_question),
+        )
+    ]
+    terms = tuple(dict.fromkeys(term for term in raw_terms if len(term) >= 2))
+    if not terms:
+        return []
+    matched: list[PostRecord] = []
+    for post in posts:
+        lower_text = post.text.lower()
+        words = set(re.findall(r"[a-z0-9_]+", lower_text))
+        if any((term in words) or (len(term) >= 4 and term in lower_text) for term in terms):
+            matched.append(post)
+    return matched
 
 
 def _extract_posts(response: Any) -> list[PostRecord]:

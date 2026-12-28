@@ -393,8 +393,10 @@ cp .env.example .env
 | `ZKML_JOB_WORKERS` | `int` | `2` | `1..8` `JobRunner` worker threads. |
 | `ZKML_MAX_QUEUED_JOBS` | `int` | `16` | `1..128` pending jobs before returning `429`. |
 | `ZKML_JOB_TTL_SEC` | `int` | `900` | `30..86400` seconds before finished jobs expire. |
-| `ZKML_BLUESKY_USERNAME` | `str` | `""` | Optional Bluesky handle fallback for unauthenticated web requests. |
-| `ZKML_BLUESKY_APP_PASSWORD` | `str` | `""` | App password fallback for CLI/web requests (never accepted via `--password` CLI flag). |
+| `ZKML_BLUESKY_USERNAME` | `str` | `""` | Optional operator Bluesky handle (used only when `ZKML_ALLOW_OPERATOR_BLUESKY_FALLBACK=true`). |
+| `ZKML_BLUESKY_APP_PASSWORD` | `str` | `""` | App password for CLI or opt-in web fallback (never accepted via `--password`). |
+| `ZKML_ALLOW_OPERATOR_BLUESKY_FALLBACK` | `bool` | `false` | Enables operator Bluesky credential fallback for unauthenticated web requests. |
+| `ZKML_RELEASE_SHA` | `str` | `""` | Optional revision identifier exposed in `/health` `release` field during deployment rollouts. |
 
 </details>
 

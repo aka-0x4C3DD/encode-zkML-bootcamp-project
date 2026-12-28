@@ -66,6 +66,8 @@ class Settings(BaseSettings):
     bluesky_timeout_sec: float = Field(default=10.0, ge=1.0, le=60.0)
     bluesky_username: str = ""
     bluesky_app_password: str = Field(default="", repr=False)
+    allow_operator_bluesky_fallback: bool = False
+    release_sha: str = ""
 
     flask_host: str = "127.0.0.1"
     flask_port: int = Field(default=5000, ge=1, le=65535)
@@ -119,6 +121,19 @@ class Settings(BaseSettings):
     def resolve_results_dir(self) -> Path:
         """Return directory for CLI visualization outputs."""
         return self.resolve_runtime_dir() / "results"
+
+    def resolve_release_id(self) -> str | None:
+        """Return configured or CI-injected revision identifier, or None if unset."""
+        for candidate in (
+            self.release_sha,
+            os.environ.get("COMMIT_SHA", ""),
+            os.environ.get("GIT_COMMIT_SHA", ""),
+            os.environ.get("SOURCE_COMMIT", ""),
+        ):
+            cleaned = candidate.strip()
+            if cleaned:
+                return cleaned
+        return None
 
     def validate_security(self) -> str:
         """Validate environment security invariants and return the active Flask secret key."""

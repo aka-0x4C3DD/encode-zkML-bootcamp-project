@@ -101,26 +101,29 @@ def health() -> tuple[Response, int]:
 
     prepared = service.is_backend_prepared()
     status_code = 200 if prepared else 503
-    return (
-        jsonify(
-            {
-                "status": "ready" if prepared else "unprepared",
-                "privacy_backend": state.settings.privacy_backend,
-                "classifier_profile": service.classifier.profile_name,
-                "backend_prepared": prepared,
-            }
-        ),
-        status_code,
-    )
+    body: dict[str, Any] = {
+        "status": "ready" if prepared else "unprepared",
+        "privacy_backend": state.settings.privacy_backend,
+        "classifier_profile": service.classifier.profile_name,
+        "backend_prepared": prepared,
+    }
+    release_id = state.settings.resolve_release_id()
+    if release_id:
+        body["release"] = release_id
+    return jsonify(body), status_code
 
 
 def _resolve_analyze_credentials(
     req: AnalyzeRequest,
     settings: Any,
 ) -> tuple[str, str] | None:
-    """Resolve user-supplied Bluesky credentials with optional configured fallback."""
+    """Resolve user-supplied Bluesky credentials with explicit opt-in operator fallback."""
     if req.username and req.password:
         return (req.username, req.password)
+    if req.username or req.password:
+        return None
+    if not getattr(settings, "allow_operator_bluesky_fallback", False):
+        return None
     cfg_user = str(getattr(settings, "bluesky_username", "") or "").strip()
     cfg_pass = str(getattr(settings, "bluesky_app_password", "") or "")
     if cfg_user and cfg_pass:

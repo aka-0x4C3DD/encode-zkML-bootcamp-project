@@ -22,6 +22,7 @@ RUN python3 -m venv /opt/venv \
 FROM python:3.14-slim@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0 AS runtime
 
 ARG PREBAKE_PUBLIC_ARTIFACTS=1
+ARG ZKML_RELEASE_SHA=""
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -33,6 +34,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     ZKML_ENV=production \
     ZKML_RUNTIME_DIR=/app/runtime_artifacts \
     ZKML_PREBUILT_DIR=/app/prebuilt_artifacts \
+    ZKML_RELEASE_SHA="${ZKML_RELEASE_SHA}" \
     ZKML_FLASK_HOST=0.0.0.0 \
     ZKML_FLASK_PORT=5000
 
@@ -40,7 +42,7 @@ RUN groupadd --gid 10001 appgroup \
     && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin appuser \
     && mkdir -p /app/runtime_artifacts/.cache/huggingface /app/prebuilt_artifacts/.cache/huggingface \
     && chown -R appuser:appgroup /app \
-    && chmod 1777 /app/runtime_artifacts /app/runtime_artifacts/.cache /app/runtime_artifacts/.cache/huggingface
+    && chmod 0775 /app/runtime_artifacts /app/runtime_artifacts/.cache /app/runtime_artifacts/.cache/huggingface
 
 WORKDIR /app
 

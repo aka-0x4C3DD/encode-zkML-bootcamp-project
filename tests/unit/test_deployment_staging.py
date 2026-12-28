@@ -315,8 +315,10 @@ def test_build_pages_renders_assets_escapes_urls_and_rejects_broken_assets(
     rendered = (out_dir / "index.html").read_text(encoding="utf-8")
     assert "{{" not in rendered and "}}" not in rendered
     assert "Launch Live Web App" in rendered
-    assert "https://aka-0x4c3dd-zkml-emotion.hf.space" in rendered
-    assert "https://aka-0x4c3dd.github.io/encode-zkML-bootcamp-project/?tag=a&amp;b=1" in rendered
+    extractor = build_pages._RelativeLinkExtractor()
+    extractor.feed(rendered)
+    assert "https://aka-0x4c3dd-zkml-emotion.hf.space" in extractor.refs
+    assert "https://aka-0x4c3dd.github.io/encode-zkML-bootcamp-project/?tag=a&b=1" in extractor.refs
 
     for rel in (
         ".nojekyll",
@@ -376,7 +378,7 @@ def test_verify_live_deployment_polls_health_checks_headers_and_triggers_hook(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify HTTPS endpoint validation, webhook POST, /health 503->200 retry, and headers."""
+    """Validate HTTPS URLs, redacted hook errors, /health release checks, and output guards."""
     assert (
         verify_live_deployment.validate_https_endpoint("https://zkml.leapcell.app/")
         == "https://zkml.leapcell.app"
@@ -389,10 +391,29 @@ def test_verify_live_deployment_polls_health_checks_headers_and_triggers_hook(
         with pytest.raises(ValueError):
             verify_live_deployment.validate_https_endpoint(bad)
 
+    with pytest.raises(ValueError, match="<redacted>") as exc_info:
+        verify_live_deployment.validate_https_endpoint(
+            "http://secret-hook-token.invalid", "hook-url"
+        )
+    assert "secret-hook-token" not in str(exc_info.value)
+
     calls: list[tuple[str, str]] = []
     health_seq: list[tuple[int, dict[str, str], bytes]] = [
-        (503, {}, json.dumps({"status": "unprepared"}).encode("utf-8")),
-        (200, {}, json.dumps({"status": "ready", "backend_prepared": True}).encode("utf-8")),
+        (200, {}, b"[]"),
+        (
+            200,
+            {},
+            json.dumps(
+                {"status": "ready", "backend_prepared": True, "release": "0000000stale"}
+            ).encode("utf-8"),
+        ),
+        (
+            200,
+            {},
+            json.dumps(
+                {"status": "ready", "backend_prepared": True, "release": "abcdef123456"}
+            ).encode("utf-8"),
+        ),
     ]
 
     def _fake_req(
@@ -413,10 +434,11 @@ def test_verify_live_deployment_polls_health_checks_headers_and_triggers_hook(
     monkeypatch.setattr(verify_live_deployment, "_https_request", _fake_req)
     monkeypatch.setattr(verify_live_deployment.time, "sleep", lambda _s: None)
     gh_out = tmp_path / "out.txt"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(gh_out))
     live = verify_live_deployment.verify_live_deployment(
         "https://zkml.leapcell.app/",
         raw_hook_url="https://hooks.leapcell.invalid/trigger",
-        github_output=gh_out,
+        expected_sha="abcdef1234567890",
         deadline_sec=30.0,
         poll_interval_sec=0.0,
     )
@@ -426,8 +448,16 @@ def test_verify_live_deployment_polls_health_checks_headers_and_triggers_hook(
         ("POST", "https://hooks.leapcell.invalid/trigger"),
         ("GET", "https://zkml.leapcell.app/health"),
         ("GET", "https://zkml.leapcell.app/health"),
+        ("GET", "https://zkml.leapcell.app/health"),
         ("GET", "https://zkml.leapcell.app/"),
     ]
+    with pytest.raises(ValueError, match="--expected-sha"):
+        verify_live_deployment.verify_live_deployment(
+            "https://zkml.leapcell.app/",
+            raw_hook_url="https://hooks.leapcell.invalid/trigger",
+        )
+    with pytest.raises(ValueError, match="Unsafe github-output"):
+        verify_live_deployment._write_app_url_output("/etc/zkml-escape-out", "https://a.example")
     assert verify_live_deployment.main(["--app-url", "http://insecure.invalid"]) == 2
 
 

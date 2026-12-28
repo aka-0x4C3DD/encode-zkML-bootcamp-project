@@ -343,7 +343,7 @@ def test_dockerfile_security_uid_and_entrypoint_invariants() -> None:
     assert "USER 10001:10001" in dockerfile
     assert "HOME=/tmp" in dockerfile
     assert (
-        "chmod 1777 /app/runtime_artifacts /app/runtime_artifacts/.cache "
+        "chmod 0775 /app/runtime_artifacts /app/runtime_artifacts/.cache "
         "/app/runtime_artifacts/.cache/huggingface" in dockerfile
     )
     assert 'CMD ["/usr/local/bin/zkml-entrypoint.sh"]' in dockerfile
@@ -509,3 +509,21 @@ def test_docker_entrypoint_seeds_prebuilt_public_artifacts(tmp_path: Path) -> No
     assert seeded_hf.is_file() and seeded_hf.read_bytes() == b"weights"
     calls = _read_shim_log(log_path)
     assert [c["cmd"] for c in calls] == ["zkml-emotion", "gunicorn"]
+
+
+def test_docker_entrypoint_writable_dir_assigns_hf_home_with_prebuilt_dir(tmp_path: Path) -> None:
+    """Assign HF_HOME and XDG_CACHE_HOME under set -u when runtime_dir is already writable."""
+    prebuilt = tmp_path / "prebuilt"
+    (prebuilt / ".cache" / "huggingface").mkdir(parents=True)
+    (prebuilt / ".cache" / "huggingface" / "weights.bin").write_bytes(b"ok")
+    runtime_dir = tmp_path / "writable_rt"
+    runtime_dir.mkdir()
+    bin_dir, log_path = _install_entrypoint_shims(tmp_path, initially_prepared=True)
+    proc = _run_entrypoint(
+        bin_dir,
+        {"ZKML_RUNTIME_DIR": str(runtime_dir), "ZKML_PREBUILT_DIR": str(prebuilt)},
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert (runtime_dir / ".cache" / "huggingface" / "weights.bin").read_bytes() == b"ok"
+    calls = _read_shim_log(log_path)
+    assert calls[1]["hf_home"] == str(runtime_dir / ".cache" / "huggingface")
