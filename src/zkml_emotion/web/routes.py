@@ -120,8 +120,6 @@ def _resolve_analyze_credentials(
     """Resolve user-supplied Bluesky credentials with explicit opt-in operator fallback."""
     if req.username and req.password:
         return (req.username, req.password)
-    if req.username or req.password:
-        return None
     if not getattr(settings, "allow_operator_bluesky_fallback", False):
         return None
     cfg_user = str(getattr(settings, "bluesky_username", "") or "").strip()

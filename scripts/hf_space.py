@@ -222,49 +222,26 @@ def _configure_space(api: Any, space_id: str, zkml_secret_key: str) -> None:
         api.add_space_variable(repo_id=space_id, key=key, value=value)
 
 
-def _resolve_live_space_url(api: Any, space_id: str) -> str:
-    """Query Space info for canonical host and normalize to a validated HTTPS URL."""
+def _resolve_live_space_url(
+    api: Any,
+    space_id: str,
+    *,
+    expected_revision: str = "",
+) -> str:
+    """Query Space info, verify uploaded commit HEAD when given, and return HTTPS URL."""
     info = api.space_info(space_id)
+    expected_clean = expected_revision.strip().lower()
+    if expected_clean:
+        repo_sha = str(getattr(info, "sha", "") or "").strip().lower()
+        if repo_sha != expected_clean:
+            raise RuntimeError(
+                f"Space repository HEAD {repo_sha!r} != uploaded commit {expected_clean!r}."
+            )
     host = getattr(info, "host", None)
     if not host:
         runtime = getattr(info, "runtime", None)
         host = getattr(runtime, "domain", None) if runtime is not None else None
     return normalize_space_url(space_id, host=host)
-
-
-def _extract_runtime_sha(runtime: Any) -> str:
-    """Extract normalized active commit SHA reported by a Space runtime payload, if any."""
-    raw_meta = getattr(runtime, "raw", None)
-    sha_val = getattr(runtime, "sha", None) or (
-        raw_meta.get("sha") if isinstance(raw_meta, dict) else None
-    )
-    return str(sha_val or "").strip().lower()
-
-
-def _wait_for_space_running(
-    api: Any,
-    space_id: str,
-    *,
-    expected_revision: str = "",
-    deadline_sec: float = 600.0,
-    poll_interval_sec: float = 5.0,
-) -> None:
-    """Poll Hugging Face Space runtime until RUNNING on the uploaded revision."""
-    deadline = time.monotonic() + deadline_sec
-    last_stage = "UNKNOWN"
-    target_rev = expected_revision.strip().lower()
-    while time.monotonic() < deadline:
-        runtime = api.get_space_runtime(space_id)
-        stage = str(getattr(runtime, "stage", "UNKNOWN"))
-        last_stage = stage
-        if stage in ERROR_STAGES:
-            raise RuntimeError(f"Space {space_id} entered failure stage {stage}.")
-        if stage == "RUNNING":
-            active_sha = _extract_runtime_sha(runtime)
-            if not target_rev or not active_sha or active_sha == target_rev:
-                return
-        time.sleep(poll_interval_sec)
-    raise TimeoutError(f"Timed out waiting for Space {space_id} to reach RUNNING ({last_stage}).")
 
 
 def _https_get(url: str, *, timeout: float = 10.0) -> tuple[int, bytes]:
@@ -286,8 +263,11 @@ def _https_get(url: str, *, timeout: float = 10.0) -> tuple[int, bytes]:
         conn.close()
 
 
-def _probe_health_once(health_url: str, *, expected_release: str = "") -> bool:
-    """Return True if /health responds HTTP 200 ready and matches expected_release when set."""
+def _probe_health_once(health_url: str, *, expected_release: str) -> bool:
+    """Return True if /health responds HTTP 200 ready and matches expected_release."""
+    expected_prefix = expected_release.strip().lower()[:12]
+    if not expected_prefix:
+        return False
     try:
         status, body = _https_get(health_url, timeout=10.0)
     except (http.client.HTTPException, TimeoutError, OSError):
@@ -300,48 +280,37 @@ def _probe_health_once(health_url: str, *, expected_release: str = "") -> bool:
         return False
     if not isinstance(payload, dict) or payload.get("status") != "ready":
         return False
-    expected_prefix = expected_release.strip().lower()[:12]
-    if expected_prefix:
-        actual_rel = str(payload.get("release", "") or "").strip().lower()
-        return actual_rel == expected_prefix
-    return True
+    actual_rel = str(payload.get("release", "") or "").strip().lower()
+    return actual_rel == expected_prefix
 
 
-def _runtime_ready_for_revision(api: Any, space_id: str, target_rev: str) -> bool:
-    """Return True if runtime is RUNNING without revision mismatch, raising on error stages."""
+def _is_space_running(api: Any, space_id: str) -> bool:
+    """Return True when Space runtime reaches RUNNING, raising immediately on error stages."""
     runtime = api.get_space_runtime(space_id)
     stage = str(getattr(runtime, "stage", "UNKNOWN"))
     if stage in ERROR_STAGES:
         raise RuntimeError(f"Space {space_id} entered failure stage {stage}.")
-    if stage != "RUNNING":
-        return False
-    active_sha = _extract_runtime_sha(runtime)
-    return not (target_rev and active_sha and active_sha != target_rev)
+    return stage == "RUNNING"
 
 
 def _wait_for_health_ready(
     space_url: str,
     *,
-    expected_release: str = "",
-    expected_revision: str = "",
-    api: Any = None,
-    space_id: str = "",
-    deadline_sec: float = 120.0,
+    expected_release: str,
+    api: Any,
+    space_id: str,
+    deadline_sec: float = 600.0,
     poll_interval_sec: float = 5.0,
 ) -> None:
-    """Poll Space /health with bounded retry until active revision is ready."""
+    """Poll Space runtime stage and /health release tag until new revision is ready."""
+    if not expected_release.strip():
+        raise ValueError("expected_release is required to verify live Space readiness.")
     health_url = f"{space_url}/health"
-    target_rev = expected_revision.strip().lower()
     deadline = time.monotonic() + deadline_sec
     while time.monotonic() < deadline:
-        if (
-            api is not None
-            and space_id
-            and not _runtime_ready_for_revision(api, space_id, target_rev)
+        if _is_space_running(api, space_id) and _probe_health_once(
+            health_url, expected_release=expected_release
         ):
-            time.sleep(poll_interval_sec)
-            continue
-        if _probe_health_once(health_url, expected_release=expected_release):
             return
         time.sleep(poll_interval_sec)
     raise TimeoutError(f"Timed out waiting for {health_url} to return HTTP 200 ready.")
@@ -399,19 +368,13 @@ def deploy_space(
             delete_patterns=["*"],
         )
     uploaded_revision = str(getattr(commit_info, "oid", "") or "").strip()
+    if not uploaded_revision:
+        raise RuntimeError("upload_folder did not return a commit revision id.")
 
-    space_url = _resolve_live_space_url(api, space_id)
-    _wait_for_space_running(
-        api,
-        space_id,
-        expected_revision=uploaded_revision,
-        deadline_sec=runtime_deadline_sec,
-        poll_interval_sec=poll_interval_sec,
-    )
+    space_url = _resolve_live_space_url(api, space_id, expected_revision=uploaded_revision)
     _wait_for_health_ready(
         space_url,
         expected_release=deploy_release,
-        expected_revision=uploaded_revision,
         api=api,
         space_id=space_id,
         deadline_sec=max(runtime_deadline_sec, health_deadline_sec),

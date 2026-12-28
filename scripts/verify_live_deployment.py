@@ -63,8 +63,11 @@ def _trigger_deploy_hook(hook_url: str) -> None:
         raise RuntimeError(f"Deploy webhook returned HTTP {status}.")
 
 
+MIN_RELEASE_SHA_PREFIX = 12
+
+
 def _release_matches(actual: object, expected_sha: str) -> bool:
-    """Return True when /health release equals expected or shares a >=7 char SHA prefix."""
+    """Match exact release tags (>=6 chars) or 12+ char /health SHA prefixes of expected_sha."""
     if not isinstance(actual, str):
         return False
     norm_actual = actual.strip().lower()
@@ -73,10 +76,11 @@ def _release_matches(actual: object, expected_sha: str) -> bool:
         return False
     if norm_actual == norm_expected:
         return True
-    if len(norm_actual) < 7 or len(norm_expected) < 7:
-        return False
-    shorter, longer = sorted((norm_actual, norm_expected), key=len)
-    return longer.startswith(shorter)
+    return (
+        len(norm_actual) >= MIN_RELEASE_SHA_PREFIX
+        and len(norm_expected) >= len(norm_actual)
+        and norm_expected.startswith(norm_actual)
+    )
 
 
 def _check_health_ready(app_url: str, *, expected_sha: str = "") -> bool:
@@ -130,14 +134,12 @@ def _resolve_safe_output_path(raw_path: str) -> Path:
     while True:
         if curr in raw_allowed or curr in allowed_roots or curr.parent == curr:
             break
-        resolved_curr = curr.resolve()
-        if resolved_curr in allowed_roots or not any(
-            resolved_curr == root or resolved_curr.is_relative_to(root)
-            for root in allowed_roots
-        ):
-            break
         if curr.is_symlink():
+            if curr.resolve() in allowed_roots:
+                break
             raise ValueError("Refusing symlinked github-output path.")
+        if curr.resolve() in allowed_roots:
+            break
         curr = curr.parent
 
     candidate = full_input.resolve()

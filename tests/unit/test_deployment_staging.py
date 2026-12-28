@@ -137,9 +137,9 @@ class _FakeHfApi:
         return SimpleNamespace(oid=self.upload_oid)
 
     def space_info(self, space_id: str) -> Any:
-        """Return Space metadata namespace with optional host."""
+        """Return Space metadata namespace with optional host and active HEAD SHA."""
         del space_id
-        return type("SpaceInfo", (), {"host": self.host, "runtime": None})()
+        return type("SpaceInfo", (), {"host": self.host, "sha": self.upload_oid, "runtime": None})()
 
     def get_space_runtime(self, space_id: str) -> Any:
         """Pop the next scripted runtime stage and optional raw SHA."""
@@ -341,12 +341,27 @@ def test_hf_space_deploy_waits_for_new_revision_and_rejects_stale_running(
     )
     assert [req[3] for req in http_stale.requests] == ["/health", "/health", "/"]
 
-    api_fail = _FakeHfApi(
-        stages=["RUNNING", "RUNNING", "BUILD_ERROR"],
-        runtime_shas=["rev-old", "rev-old", "revnew123456"],
+    api_fail = _FakeHfApi(stages=["RUNNING", "RUNNING", "BUILD_ERROR"])
+    http_fail = _FakeHTTPSConnectionFactory(
+        {
+            "/health": [
+                (200, json.dumps({"status": "ready", "release": "000000000000"}).encode("utf-8")),
+            ],
+            "/": [(200, b"<html>ok</html>")],
+        }
     )
     monkeypatch.setattr(huggingface_hub, "HfApi", api_fail)
+    monkeypatch.setattr(hf_space.http.client, "HTTPSConnection", http_fail)
     with pytest.raises(RuntimeError, match="BUILD_ERROR"):
+        hf_space.deploy_space(
+            REPO_ROOT,
+            "aka-0x4C3DD/zkml-emotion",
+            runtime_deadline_sec=30.0,
+            poll_interval_sec=0.0,
+        )
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", _FakeHfApi(stages=["RUNNING"], upload_oid=""))
+    with pytest.raises(RuntimeError, match="commit revision id"):
         hf_space.deploy_space(
             REPO_ROOT,
             "aka-0x4C3DD/zkml-emotion",
@@ -562,16 +577,21 @@ def test_verify_live_deployment_polls_health_checks_headers_and_triggers_hook(
         verify_live_deployment._resolve_safe_output_path(str(symlink_dir / "out.txt"))
     with pytest.raises(ValueError, match="parent traversal"):
         verify_live_deployment._resolve_safe_output_path(str(real_dir / ".." / "out.txt"))
+    sym_outside = tmp_path / "sym_outside"
+    sym_outside.symlink_to("/etc")
+    with pytest.raises(ValueError, match="symlinked"):
+        verify_live_deployment._resolve_safe_output_path(str(sym_outside / "out.txt"))
     assert verify_live_deployment._release_matches("v1.2.3", "v1.2.3")
-    assert verify_live_deployment._release_matches("abcdef1", "abcdef123456")
-    assert not verify_live_deployment._release_matches("abcdef", "abcdef123456")
+    assert verify_live_deployment._release_matches("abcdef123456", "abcdef1234567890")
+    assert not verify_live_deployment._release_matches("abcdef1", "abcdef123456")
     assert not verify_live_deployment._release_matches("abcdef123456", "a")
-    real_runner = tmp_path / "real_runner"
-    real_runner.mkdir()
-    alias_runner = tmp_path / "alias_runner"
-    alias_runner.symlink_to(real_runner)
+    real_prefix = tmp_path / "real_os"
+    real_runner = real_prefix / "runner_temp"
+    real_runner.mkdir(parents=True)
+    alias_prefix = tmp_path / "alias_os"
+    alias_prefix.symlink_to(real_prefix)
     monkeypatch.setenv("RUNNER_TEMP", str(real_runner))
-    alias_out = alias_runner / "nested" / "out.txt"
+    alias_out = alias_prefix / "runner_temp" / "nested" / "out.txt"
     assert verify_live_deployment._resolve_safe_output_path(str(alias_out)) == (
         real_runner / "nested" / "out.txt"
     ).resolve()
