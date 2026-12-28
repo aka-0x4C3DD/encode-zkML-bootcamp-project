@@ -4,6 +4,7 @@ import base64
 import concurrent.futures
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -20,6 +21,12 @@ from tests.conftest import (
 )
 from zkml_emotion.cli import main as cli_main
 from zkml_emotion.config import Settings
+from zkml_emotion.domain.exceptions import (
+    AuthenticationError,
+    ExternalServiceError,
+    PrivacyBackendError,
+    ValidationError,
+)
 from zkml_emotion.domain.models import PostRecord, PrivacyMode
 from zkml_emotion.ml.head import forward_head
 from zkml_emotion.privacy.fhe_tenseal import FHEClientKeyring
@@ -74,7 +81,7 @@ def test_app_security_headers_debug_off_and_csrf_enforced(tmp_path: Path) -> Non
     assert "Content-Security-Policy" in home.headers
     assert home.headers["X-Content-Type-Options"] == "nosniff"
     assert home.headers["X-Frame-Options"] == "DENY"
-    assert home.headers["Referrer-Policy"] == "no-referrer"
+    assert home.headers["Referrer-Policy"] == "same-origin"
 
     no_csrf = client.post("/api/v1/analyze", json={"question": "ethereum zkml"})
     assert no_csrf.status_code == 400
@@ -321,3 +328,130 @@ def test_cli_serve_does_not_eagerly_construct_service(
     assert cli_main(["serve", "--host", "127.0.0.1", "--port", "5055"]) == 0
     assert constructed == 0
     assert seen_calls == [("127.0.0.1", 5055, False)]
+
+
+def _make_sync_ui_context(tmp_path: Path):
+    """Create sync_ui Flask test client, spy fetcher, config, service, and CSRF token."""
+
+    class _CredSpyFetcher(FakePostFetcher):
+        def __init__(self) -> None:
+            super().__init__()
+            self.seen_credentials: list[tuple[str, str] | None] = []
+
+        def search(self, query_plan, limit=20, credentials=None):
+            self.seen_credentials.append(credentials)
+            return super().search(query_plan, limit=limit, credentials=credentials)
+
+    spec = make_synthetic_head_spec(tmp_path)
+    spy_fetcher = _CredSpyFetcher()
+    cfg = Settings(
+        env="testing",
+        base_dir=tmp_path,
+        runtime_dir=tmp_path / "rt",
+        privacy_backend="fhe",
+        sync_ui=True,
+        release_sha="abcdef123456",
+        bluesky_username="bot.bsky.social",
+        bluesky_app_password="fallback-app-password",  # noqa: S106  # nosec B106
+        allow_operator_bluesky_fallback=False,
+        rate_limit_enabled=False,
+        min_similarity=-1.0,
+    )
+    svc = AnalysisService(settings=cfg, classifier=FakeEmotionClassifier(spec), fetcher=spy_fetcher)
+    svc.prepare_backend("fhe")
+    client = create_app(settings=cfg, service=svc).test_client()
+    return cfg, svc, spy_fetcher, client
+
+
+def test_sync_ui_mode_and_server_bluesky_credential_fallback(tmp_path: Path) -> None:
+    """Serve sync HTTP 200 results in sync_ui mode and gate operator credential fallback."""
+    cfg, _, spy_fetcher, client = _make_sync_ui_context(tmp_path)
+    assert client.get("/health").get_json()["release"] == "abcdef123456"
+    html = client.get("/").get_data(as_text=True)
+    assert '<meta name="zkml-sync-ui" content="true">' in html
+    tok = extract_csrf_token(html)
+
+    resp_default = client.post(
+        "/api/v1/analyze",
+        json={"question": "ethereum zkml", "limit": 2, "privacy_backend": "fhe"},
+        headers={"X-CSRFToken": tok},
+    )
+    assert resp_default.status_code == 200
+    body = resp_default.get_json()
+    assert body["privacy"]["mode"] == "fhe" and body["privacy"]["verified"] is True
+    assert "job_id" not in body
+
+    partial = client.post(
+        "/api/v1/analyze",
+        json={"question": "partial user", "limit": 2, "username": "only.user"},
+        headers={"X-CSRFToken": tok},
+    )
+    assert partial.status_code == 400
+
+    cfg.allow_operator_bluesky_fallback = True
+    client.post(
+        "/api/v1/analyze",
+        json={
+            "question": "explicit user",
+            "limit": 2,
+            "username": "caller.bsky.social",
+            "password": "caller-app-password",
+        },
+        headers={"X-CSRFToken": tok},
+    )
+    client.post(
+        "/api/v1/analyze",
+        json={"question": "anon opt-in", "limit": 2},
+        headers={"X-CSRFToken": tok},
+    )
+    assert spy_fetcher.seen_credentials == [
+        None,
+        ("caller.bsky.social", "caller-app-password"),
+        ("bot.bsky.social", "fallback-app-password"),
+    ]
+    assert "fallback-app-password" not in repr(cfg)
+
+
+def test_sync_ui_mode_maps_domain_errors_and_empty_results(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify sync_ui mode handles empty fallback creds, domain errors, and 0-post 404."""
+    cfg, svc, spy_fetcher, client = _make_sync_ui_context(tmp_path)
+    tok = extract_csrf_token(client.get("/").get_data(as_text=True))
+    cfg.allow_operator_bluesky_fallback = True
+    cfg.bluesky_app_password = ""
+    client.post(
+        "/api/v1/analyze",
+        json={"question": "missing fallback pw", "limit": 2},
+        headers={"X-CSRFToken": tok},
+    )
+    assert spy_fetcher.seen_credentials[-1] is None
+
+    for exc, expected_code in (
+        (ValidationError("bad"), 400),
+        (AuthenticationError("auth"), 401),
+        (ExternalServiceError("ext"), 502),
+        (PrivacyBackendError("priv"), 422),
+    ):
+
+        def _raise_err(*_args: object, _e: Exception = exc, **_kwargs: object) -> None:
+            raise _e
+
+        monkeypatch.setattr(svc, "analyze_question", _raise_err)
+        err_resp = client.post(
+            "/api/v1/analyze",
+            json={"question": "err probe", "limit": 2},
+            headers={"X-CSRFToken": tok},
+        )
+        assert err_resp.status_code == expected_code
+
+    monkeypatch.setattr(
+        svc, "analyze_question", lambda *_a, **_kw: SimpleNamespace(post_count=0, privacy={})
+    )
+    empty_resp = client.post(
+        "/api/v1/analyze",
+        json={"question": "no posts", "limit": 2},
+        headers={"X-CSRFToken": tok},
+    )
+    assert empty_resp.status_code == 404

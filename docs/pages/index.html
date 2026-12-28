@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>zkml-emotion | Privacy-Preserving Bluesky Emotion Analysis</title>
+  <meta
+    name="description"
+    content="Privacy-preserving Bluesky emotion analysis combining Model2Vec potion-base-8M embeddings, TenSEAL CKKS FHE, and EZKL Halo2 ZKP."
+  >
+  <link rel="canonical" href="{{PAGES_URL}}">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="site-nav">
+    <div class="container nav-inner">
+      <a class="brand" href="#top">zkml-emotion</a>
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a href="#preview">Live UI</a>
+        <a href="#backends">Privacy Backends</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#docs">Documentation</a>
+        <a href="{{HF_SPACE_URL}}">Live Web App</a>
+        <a href="{{REPO_URL}}">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="container">
+        <span class="hero-badge">v1.0.0 &middot; Unlicense &middot; Python 3.14</span>
+        <h1 class="hero-title">Privacy-Preserving Bluesky Emotion Analysis</h1>
+        <p class="hero-subtitle">
+          <code>zkml-emotion</code> fetches and semantically reranks public Bluesky posts, encodes text with
+          <code>minishlab/potion-base-8M</code>, and executes 7-class Ekman emotion classification across
+          <strong>TenSEAL CKKS FHE</strong>, <strong>EZKL Halo2/KZG ZKP</strong>, and honest baseline backends.
+        </p>
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="{{HF_SPACE_URL}}">Launch Live Web App</a>
+          <a class="btn btn-secondary" href="{{REPO_URL}}">View Source on GitHub</a>
+        </div>
+      </div>
+    </section>
+
+    <section id="preview" class="section">
+      <div class="container">
+        <h2 class="section-title">Live Web Application</h2>
+        <p class="section-lead">
+          Interactive Flask + Gunicorn web interface running TenSEAL CKKS encrypted classification and EZKL Halo2 proving.
+        </p>
+        <figure class="showcase-frame">
+          <img
+            class="showcase-img"
+            src="assets/ui-live-analysis.png"
+            alt="zkml-emotion web application running verified TenSEAL CKKS FHE emotion analysis over Bluesky posts"
+          >
+          <figcaption class="showcase-caption">
+            Live TenSEAL CKKS FHE analysis output with verified privacy metadata, emotion distribution charts, and reranked Bluesky posts.
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section id="backends" class="section">
+      <div class="container">
+        <h2 class="section-title">Privacy &amp; Verification Backends</h2>
+        <div class="callout">
+          <strong>Honest Cryptographic Boundaries:</strong>
+          In single-node mode, the server retrieves <em>public</em> Bluesky posts via <code>public.api.bsky.app</code>.
+          In <strong>Split-Client FHE</strong> (<code>GET /api/v1/fhe/public-info</code>,
+          <code>POST /api/v1/fhe/classify</code>), raw feature vectors and secret keys never leave the caller.
+          EZKL ZKP proves and verifies only the compact <code>[1, 256] -&gt; [1, 7]</code> classification head.
+        </div>
+
+        <div class="table-wrap">
+          <table class="spec-table">
+            <thead>
+              <tr>
+                <th>Backend</th>
+                <th>Mechanism</th>
+                <th>Verification Status</th>
+                <th>Privacy Boundary</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>fhe</code> (default)</td>
+                <td>TenSEAL CKKS (<code>N=8192</code>, <code>ZKF1</code> framing)</td>
+                <td><code>verified: true</code></td>
+                <td><code>single_node_verifiable_fhe</code> / Split-Client API</td>
+              </tr>
+              <tr>
+                <td><code>zkp</code></td>
+                <td>EZKL Halo2/KZG (SHA-256 pinned circuit + <code>ezkl.verify()</code>)</td>
+                <td><code>verified: true</code></td>
+                <td><code>verifiable_head_zkp</code> (<code>classification_head_only</code>)</td>
+              </tr>
+              <tr>
+                <td><code>plaintext</code></td>
+                <td>Direct NumPy <code>forward_head</code> evaluation</td>
+                <td><code>verified: false</code></td>
+                <td><code>plaintext_baseline</code></td>
+              </tr>
+              <tr>
+                <td><code>mock_zk</code></td>
+                <td>SHA-256 commitment stub for local UI/dev testing</td>
+                <td><code>verified: false</code>, <code>is_mock: true</code></td>
+                <td><code>mock_non_cryptographic</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="architecture" class="section">
+      <div class="container">
+        <h2 class="section-title">Architecture Highlights</h2>
+        <div class="card-grid">
+          <article class="card">
+            <h3 class="card-heading">Distilled Polynomial MLP</h3>
+            <p class="card-body">
+              Replaces non-polynomial activations with <code>0.125z^2 + 0.5z</code> on top of
+              <code>potion-base-8M</code> (256-dim), keeping CKKS multiplicative depth and Halo2 circuit size compact.
+            </p>
+          </article>
+          <article class="card">
+            <h3 class="card-heading">Strict Secret Separation</h3>
+            <p class="card-body">
+              <code>FHEPublicEvaluator</code> rejects private contexts (<code>is_private()</code>) with zero
+              <code>.decrypt()</code> calls, while <code>ZKF1</code> binary framing eliminates <code>pickle</code>.
+            </p>
+          </article>
+          <article class="card">
+            <h3 class="card-heading">Hardened Runtime</h3>
+            <p class="card-body">
+              Multi-stage digest-pinned <code>python:3.14-slim</code> container with hash-verified wheels,
+              <code>CSRFProtect</code>, <code>Flask-Limiter</code>, strict CSP, and single-worker Gunicorn coherence.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="docs" class="section">
+      <div class="container">
+        <h2 class="section-title">Documentation, Security &amp; Licensing</h2>
+        <ul class="link-list">
+          <li><a href="{{HF_SPACE_URL}}">Live Web Application</a></li>
+          <li><a href="{{REPO_URL}}">GitHub Repository</a></li>
+          <li><a href="https://github.com/aka-0x4C3DD/encode-zkML-bootcamp-project/blob/main/docs/PACKAGING.md">Packaging &amp; SBOM Guide</a></li>
+          <li><a href="SECURITY.md">Security Policy &amp; Threat Model</a></li>
+          <li><a href="THIRD_PARTY_NOTICES.md">Third-Party Notices</a></li>
+          <li><a href="LICENSE.txt">Unlicense Dedication</a></li>
+        </ul>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>zkml-emotion (v1.0.0) &middot; Privacy-preserving ML &amp; zero-knowledge engineering</span>
+      <span><a href="{{PAGES_URL}}">Documentation Home</a> &middot; <a href="{{REPO_URL}}">Source</a></span>
+    </div>
+  </footer>
+</body>
+</html>

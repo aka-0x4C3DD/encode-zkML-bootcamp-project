@@ -23,6 +23,7 @@ screenshots
 dist
 build
 sbom
+_site
 .packaging-tmp
 .pytest_cache
 .mypy_cache

@@ -1,0 +1,44 @@
+name: Deploy Hugging Face Space
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: huggingface-spaces
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment:
+      name: huggingface-spaces
+      url: ${{ steps.deploy.outputs.space_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Install locked runtime dependencies
+        run: uv sync --frozen --no-build --no-dev
+
+      - name: Stage and deploy Hugging Face Docker Space
+        id: deploy
+        env:
+          HF_SPACE_ID: ${{ vars.HF_SPACE_ID || format('{0}/zkml-emotion', github.repository_owner) }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          ZKML_SECRET_KEY: ${{ secrets.ZKML_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          .venv/bin/python scripts/hf_space.py deploy \
+            --space-id "$HF_SPACE_ID" \
+            --github-output "$GITHUB_OUTPUT"

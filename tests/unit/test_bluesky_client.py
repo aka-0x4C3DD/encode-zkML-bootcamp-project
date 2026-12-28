@@ -14,11 +14,20 @@ from zkml_emotion.logging_config import configure_logging
 class _FakeFeed:
     """Fake Bluesky feed endpoint supporting configurable transient failures."""
 
-    def __init__(self, fail_times: int = 0, fail_query: str | None = None) -> None:
-        """Initialize failure counter and recorded search parameters."""
+    def __init__(
+        self,
+        fail_times: int = 0,
+        fail_query: str | None = None,
+        feed_posts: list[SimpleNamespace] | None = None,
+        fail_feed: bool = False,
+    ) -> None:
+        """Initialize failure counter and recorded search/feed parameters."""
         self.fail_times = fail_times
         self.fail_query = fail_query
+        self.feed_posts = feed_posts
+        self.fail_feed = fail_feed
         self.calls: list[dict] = []
+        self.feed_calls: list[dict] = []
 
     def search_posts(self, params: dict, timeout: float = 10.0) -> SimpleNamespace:
         """Return deterministic posts or raise TimeoutError on configured failures."""
@@ -139,3 +148,88 @@ def test_fallback_query_failure_preserves_primary_posts() -> None:
     )
     posts = client.search(plan, limit=5)
     assert [post.text for post in posts] == ["First post", "Topic primary"]
+
+
+def _make_feed_item(
+    uri: str,
+    text: str,
+    created_at: str = "2026-01-01T00:00:00Z",
+) -> SimpleNamespace:
+    """Construct a minimal ATProto FeedViewPost double."""
+    record = SimpleNamespace(text=text, created_at=created_at)
+    return SimpleNamespace(post=SimpleNamespace(uri=uri, record=record))
+
+
+def test_unauthenticated_search_outage_falls_back_to_public_whats_hot_feed() -> None:
+    """Fall back to topic-filtered get_feed when unauthenticated search_posts fails."""
+    fake_feed = _FakeFeed(
+        fail_times=5,
+        feed_posts=[
+            _make_feed_item("at://feed/unrelated", "Unrelated trending gardening tips"),
+            _make_feed_item("at://feed/1", "Live zkml feed post"),
+            _make_feed_item("at://feed/dup", "Live zkml feed post", "2026-01-01T00:00:01Z"),
+        ],
+    )
+
+    def _get_feed(params: dict) -> SimpleNamespace:
+        fake_feed.feed_calls.append(params)
+        return SimpleNamespace(feed=fake_feed.feed_posts)
+
+    fake_feed.get_feed = _get_feed  # type: ignore[attr-defined]
+    fake_client = SimpleNamespace(app=SimpleNamespace(bsky=SimpleNamespace(feed=fake_feed)))
+    client = BlueskyClient(client_factory=lambda **_: fake_client, max_retries=0)
+    plan = QueryPlan(original_question="privacy audit", primary_query="zk-ml", keywords=("zk-ml",))
+    posts = client.search(plan, limit=5)
+    assert [p.text for p in posts] == ["Live zkml feed post"]
+    assert fake_feed.feed_calls and fake_feed.feed_calls[0]["limit"] == 100
+
+    with pytest.raises(ExternalServiceError):
+        bad_plan = QueryPlan(
+            original_question="quantum entanglement",
+            primary_query="quantum",
+            keywords=("quantum",),
+        )
+        client.search(bad_plan, limit=5)
+
+
+def test_authenticated_search_outage_does_not_use_public_feed_fallback() -> None:
+    """Do not substitute public feed posts when an authenticated search fails."""
+    fake_client = _FakeATProtoClient(fail_times=5)
+    fake_client.app.bsky.feed.get_feed = lambda **_kw: SimpleNamespace(
+        feed=[
+            SimpleNamespace(
+                post=SimpleNamespace(
+                    uri="at://feed/1",
+                    record=SimpleNamespace(text="Should not use", created_at=""),
+                )
+            )
+        ]
+    )
+    client = BlueskyClient(client_factory=lambda **_: fake_client, max_retries=0)
+    with pytest.raises(ExternalServiceError):
+        client.search(
+            QueryPlan(original_question="zk", primary_query="zk"),
+            limit=3,
+            credentials=("alice.bsky.social", "app-pw"),
+        )
+
+
+def test_empty_or_failing_public_feed_fallback_reraises_original_error() -> None:
+    """Re-raise ExternalServiceError if public get_feed raises or yields no valid posts."""
+    empty_feed = _FakeFeed(fail_times=5)
+    empty_feed.get_feed = lambda **_kw: SimpleNamespace(feed=[])  # type: ignore[attr-defined]
+    c_empty = SimpleNamespace(app=SimpleNamespace(bsky=SimpleNamespace(feed=empty_feed)))
+    client_empty = BlueskyClient(client_factory=lambda **_: c_empty, max_retries=0)
+    with pytest.raises(ExternalServiceError):
+        client_empty.search(QueryPlan(original_question="zk", primary_query="zk"), limit=3)
+
+    failing_feed = _FakeFeed(fail_times=5)
+
+    def _boom(**_kw):
+        raise RuntimeError("feed unavailable")
+
+    failing_feed.get_feed = _boom  # type: ignore[attr-defined]
+    c_boom = SimpleNamespace(app=SimpleNamespace(bsky=SimpleNamespace(feed=failing_feed)))
+    client_boom = BlueskyClient(client_factory=lambda **_: c_boom, max_retries=0)
+    with pytest.raises(ExternalServiceError):
+        client_boom.search(QueryPlan(original_question="zk", primary_query="zk"), limit=3)

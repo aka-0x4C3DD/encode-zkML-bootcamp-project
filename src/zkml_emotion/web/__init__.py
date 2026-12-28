@@ -12,6 +12,7 @@ from flask import Flask, Response, jsonify
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from flask_wtf.csrf import CSRFError, CSRFProtect
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 from zkml_emotion.config import Settings
 from zkml_emotion.logging_config import configure_logging
@@ -20,17 +21,24 @@ from zkml_emotion.services.pipeline import AnalysisService
 
 logger = logging.getLogger(__name__)
 
-_CSP_POLICY = (
-    "default-src 'self'; "
-    "script-src 'self' https://cdn.jsdelivr.net; "
-    "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com; "
-    "font-src 'self' https://cdnjs.cloudflare.com; "
-    "img-src 'self' data:; "
-    "connect-src 'self'; "
-    "frame-ancestors 'none'; "
-    "base-uri 'self'; "
-    "form-action 'self'"
-)
+def _build_csp_policy(allow_embed_origin: str | None) -> str:
+    """Build Content-Security-Policy header value with optional HTTPS frame ancestor."""
+    frame_ancestors = (
+        f"frame-ancestors 'self' {allow_embed_origin}; "
+        if allow_embed_origin
+        else "frame-ancestors 'none'; "
+    )
+    return (
+        "default-src 'self'; "
+        "script-src 'self' https://cdn.jsdelivr.net; "
+        "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com; "
+        "font-src 'self' https://cdnjs.cloudflare.com; "
+        "img-src 'self' data:; "
+        "connect-src 'self'; "
+        f"{frame_ancestors}"
+        "base-uri 'self'; "
+        "form-action 'self'"
+    )
 
 
 @dataclass(slots=True)
@@ -89,10 +97,14 @@ def create_app(
     )
     app.config["SECRET_KEY"] = secret_key
     app.config["SESSION_COOKIE_HTTPONLY"] = True
-    app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+    app.config["SESSION_COOKIE_SAMESITE"] = (
+        "None" if active_settings.allow_embed_origin else "Lax"
+    )
     app.config["SESSION_COOKIE_SECURE"] = bool(
         active_settings.session_cookie_secure or active_settings.env == "production"
     )
+    if active_settings.trust_proxy_headers:
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)  # type: ignore[method-assign]
     app.config["WTF_CSRF_TIME_LIMIT"] = 3600
     app.config["RATELIMIT_ENABLED"] = active_settings.rate_limit_enabled
     app.config["MAX_CONTENT_LENGTH"] = 140 * 1024 * 1024
@@ -120,19 +132,29 @@ def create_app(
     from zkml_emotion.web.routes import register_routes
 
     register_routes(app, limiter)
-    _register_security_hooks(app)
+    _register_security_hooks(
+        app,
+        csp_policy=_build_csp_policy(active_settings.allow_embed_origin),
+        allow_frame_embed=active_settings.allow_embed_origin is not None,
+    )
     return app
 
 
-def _register_security_hooks(app: Flask) -> None:
+def _register_security_hooks(
+    app: Flask,
+    *,
+    csp_policy: str,
+    allow_frame_embed: bool,
+) -> None:
     """Attach security headers and sanitized error handlers."""
 
     @app.after_request
     def _apply_security_headers(response: Response) -> Response:
-        response.headers.setdefault("Content-Security-Policy", _CSP_POLICY)
+        response.headers.setdefault("Content-Security-Policy", csp_policy)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("X-Frame-Options", "DENY")
-        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        if not allow_frame_embed:
+            response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
         response.headers.setdefault(
             "Permissions-Policy",
             "geolocation=(), microphone=(), camera=()",

@@ -26,6 +26,11 @@ function getCsrfToken() {
     return meta ? meta.getAttribute("content") || "" : "";
 }
 
+function isSyncUiMode() {
+    const meta = doc.querySelector('meta[name="zkml-sync-ui"]');
+    return meta !== null && meta.getAttribute("content") === "true";
+}
+
 function getEmotionColor(emotion) {
     return EMOTION_COLOR_MAP.get(emotion) || "#A9A9A9";
 }
@@ -497,9 +502,19 @@ doc.addEventListener("DOMContentLoaded", () => {
 
     async function submitAndPollAnalysis(payload, submitGen) {
         try {
+            if (isSyncUiMode()) {
+                setProgress(35, "Running cryptographic analysis...");
+            }
             const { ok, data } = await postAnalyze(payload);
             if (submitGen !== pollGeneration) { return; }
-            if (!ok) { throw new Error(data.error || "Failed to queue analysis."); }
+            if (!ok) { throw new Error(data.error || "Failed to execute analysis."); }
+            if (typeof data.post_count === "number" && !data.job_id) {
+                setProgress(100, "Analysis complete");
+                handlePollOutcome({ ok: true, result: data }, "");
+                submitBtn.disabled = false;
+                loader.style.display = "none";
+                return;
+            }
             await runPollLifecycle(extractSafeJobId(data.job_id, data.poll_url));
         } catch (err) {
             if (submitGen !== pollGeneration) { return; }

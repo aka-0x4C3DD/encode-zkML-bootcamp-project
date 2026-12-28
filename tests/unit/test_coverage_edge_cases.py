@@ -61,8 +61,15 @@ def test_analyze_request_strips_and_normalizes_whitespace_inputs() -> None:
     assert req_blank_user.username is None
     assert req_blank_user.privacy_backend == "plaintext"
 
-    req_trimmed = AnalyzeRequest(question="zkML", username="  alice.bsky.social  ")
+    req_trimmed = AnalyzeRequest(
+        question="zkML",
+        username="  alice.bsky.social  ",
+        password=base64.b64encode(b"sample-auth-input").decode("ascii"),
+    )
     assert req_trimmed.username == "alice.bsky.social"
+
+    with pytest.raises(PydanticValidationError, match="Both username and password"):
+        AnalyzeRequest(question="zkML", username="alice.bsky.social")
 
 
 def test_auth_test_request_and_decode_strict_b64_edge_cases() -> None:

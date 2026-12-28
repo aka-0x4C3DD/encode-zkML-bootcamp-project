@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from collections.abc import Callable
 from typing import Any, Protocol
@@ -28,6 +29,11 @@ class PostFetcher(Protocol):
 
     def verify_credentials(self, username: str, password: str) -> bool:
         """Return True if Bluesky accepts the supplied credentials."""
+
+
+_DEFAULT_PUBLIC_FEED_URI = (
+    "at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.generator/whats-hot"
+)
 
 
 class BlueskyClient:
@@ -120,12 +126,48 @@ class BlueskyClient:
         seen_texts: set[str] = set()
         for idx, query in enumerate(queries):
             target = fetch_budget if idx == 0 else per_query
-            batch = self._fetch_query_batch(client, query, target, idx == 0, bool(deduped))
+            try:
+                batch = self._fetch_query_batch(client, query, target, idx == 0, bool(deduped))
+            except ExternalServiceError as exc:
+                if credentials is None and not deduped:
+                    return self._fallback_public_feed(client, query_plan, fetch_budget, exc)
+                raise
             if self._append_unique_posts(batch, deduped, seen_texts, fetch_budget):
                 return deduped
             if idx == 0 and len(deduped) >= limit:
                 break
 
+        return deduped
+
+    def _fallback_public_feed(
+        self,
+        client: Any,
+        query_plan: QueryPlan,
+        fetch_budget: int,
+        original_exc: ExternalServiceError,
+    ) -> list[PostRecord]:
+        """Fall back to topic-filtered whats-hot public feed when searchPosts fails."""
+        feed_api = getattr(getattr(getattr(client, "app", None), "bsky", None), "feed", None)
+        get_feed = getattr(feed_api, "get_feed", None)
+        if not callable(get_feed):
+            raise original_exc
+        params = {"feed": _DEFAULT_PUBLIC_FEED_URI, "limit": 100}
+        try:
+            try:
+                response = get_feed(params=params, timeout=self._timeout_sec)
+            except TypeError:
+                response = get_feed(params=params)
+        except Exception:
+            logger.warning("Bluesky public feed fallback failed after search_posts error.")
+            raise original_exc from None
+
+        raw_feed = getattr(response, "feed", None) or []
+        posts = _extract_posts_from_items([getattr(entry, "post", None) for entry in raw_feed])
+        relevant = _filter_topic_relevant_posts(posts, query_plan)
+        deduped: list[PostRecord] = []
+        self._append_unique_posts(relevant, deduped, set(), fetch_budget)
+        if not deduped:
+            raise original_exc
         return deduped
 
     def _create_session_client(self, credentials: tuple[str, str] | None) -> Any:
@@ -177,9 +219,47 @@ class BlueskyClient:
         raise ExternalServiceError("Unable to retrieve posts from Bluesky.") from last_error
 
 
+def _extract_query_terms(query_plan: QueryPlan) -> tuple[str, ...]:
+    """Extract normalized keyword and question tokens for topic filtering."""
+    kw_tokens = [
+        tok
+        for kw in query_plan.keywords
+        for tok in (
+            *re.findall(r"[a-z0-9_]{2,}", kw.lower()),
+            re.sub(r"[^a-z0-9_]", "", kw.lower()),
+        )
+        if len(tok) >= 2
+    ]
+    q_tokens = re.findall(r"[a-z0-9_]{3,}", query_plan.original_question.lower())
+    return tuple(dict.fromkeys([*kw_tokens, *q_tokens]))
+
+
+def _post_matches_terms(text: str, terms: tuple[str, ...]) -> bool:
+    """Return True when post text contains a whole-word token or 4+ char substring."""
+    lower_text = text.lower()
+    words = set(re.findall(r"[a-z0-9_]+", lower_text))
+    return any((term in words) or (len(term) >= 4 and term in lower_text) for term in terms)
+
+
+def _filter_topic_relevant_posts(
+    posts: list[PostRecord],
+    query_plan: QueryPlan,
+) -> list[PostRecord]:
+    """Retain only posts matching normalized query tokens to avoid unrelated noise."""
+    terms = _extract_query_terms(query_plan)
+    if not terms:
+        return []
+    return [post for post in posts if _post_matches_terms(post.text, terms)]
+
+
 def _extract_posts(response: Any) -> list[PostRecord]:
     """Normalize ATProto search_posts response objects into PostRecord items."""
     raw_posts = getattr(response, "posts", None) or []
+    return _extract_posts_from_items(raw_posts)
+
+
+def _extract_posts_from_items(raw_posts: list[Any]) -> list[PostRecord]:
+    """Normalize a sequence of ATProto post objects into PostRecord items."""
     extracted: list[PostRecord] = []
     for post in raw_posts:
         record = getattr(post, "record", None)
