@@ -14,9 +14,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 DEFAULT_REPO_URL = "https://github.com/aka-0x4C3DD/encode-zkML-bootcamp-project"
-DEFAULT_SPACE_URL = "https://aka-0x4c3dd-zkml-emotion.hf.space"
 DEFAULT_PAGES_URL = "https://aka-0x4c3dd.github.io/encode-zkML-bootcamp-project/"
-_SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
 _PLACEHOLDER_RE = re.compile(r"\{\{[A-Z0-9_]+\}\}")
 
 
@@ -58,18 +56,11 @@ def _clear_directory_contents(directory: Path) -> None:
             entry.unlink()
 
 
-def _normalize_slug(segment: str, label: str) -> str:
-    """Normalize an owner or Space name segment for .hf.space subdomains."""
-    slug = segment.strip().lower().replace("_", "-").replace(".", "-")
-    if not slug or not _SLUG_RE.match(slug):
-        raise ValueError(f"Invalid {label} slug for Hugging Face Space URL: {segment!r}")
-    return slug
-
-
 def _validate_https_url(raw_url: str, label: str) -> str:
-    """Validate that a URL uses HTTPS with a non-empty host and no credentials."""
+    """Validate that a URL uses HTTPS with a non-retired host and no credentials."""
     cleaned = raw_url.strip()
     parsed = urlparse(cleaned)
+    host = parsed.netloc.lower().split(":", 1)[0]
     if (
         parsed.scheme != "https"
         or not parsed.netloc
@@ -77,24 +68,30 @@ def _validate_https_url(raw_url: str, label: str) -> str:
         or any(ch.isspace() for ch in cleaned)
     ):
         raise ValueError(f"{label} must be a valid HTTPS URL without credentials: {raw_url!r}")
+    if host == "leapcell.app" or host.endswith(".leapcell.app"):
+        raise ValueError(f"{label} must not reference retired .leapcell.app host: {raw_url!r}")
     return cleaned
 
 
-def normalize_hf_space_url(raw_value: str) -> str:
-    """Normalize an HTTPS URL or owner/space slug into a canonical .hf.space URL."""
-    cleaned = raw_value.strip()
-    if not cleaned:
-        return DEFAULT_SPACE_URL
-    if "://" in cleaned:
-        return _validate_https_url(cleaned, "space-url").rstrip("/")
-    if "/" in cleaned:
-        owner, space = cleaned.split("/", 1)
-        if "/" in space:
-            raise ValueError(f"Invalid Space identifier: {raw_value!r}")
-        owner_slug = _normalize_slug(owner, "owner")
-        space_slug = _normalize_slug(space, "space")
-        return f"https://{owner_slug}-{space_slug}.hf.space"
-    raise ValueError(f"Expected https:// URL or owner/space slug, got: {raw_value!r}")
+def _resolve_cta_context(canonical_app: str, canonical_repo: str) -> dict[str, str]:
+    """Build honest hero CTA and navigation link labels from validated app/repo URLs."""
+    if canonical_app and canonical_app != canonical_repo:
+        return {
+            "{{PRIMARY_CTA_URL}}": canonical_app,
+            "{{PRIMARY_CTA_LABEL}}": "Launch Live Demo",
+            "{{SECONDARY_CTA_URL}}": canonical_repo,
+            "{{SECONDARY_CTA_LABEL}}": "View Source on GitHub",
+            "{{NAV_LIVE_LINK_URL}}": canonical_app,
+            "{{NAV_LIVE_LINK_LABEL}}": "Live Demo",
+        }
+    return {
+        "{{PRIMARY_CTA_URL}}": canonical_repo,
+        "{{PRIMARY_CTA_LABEL}}": "Browse Source on GitHub",
+        "{{SECONDARY_CTA_URL}}": "#preview",
+        "{{SECONDARY_CTA_LABEL}}": "View Capability Preview",
+        "{{NAV_LIVE_LINK_URL}}": f"{canonical_repo}/blob/main/deploy/streamlit/app.py",
+        "{{NAV_LIVE_LINK_LABEL}}": "Streamlit Entrypoint",
+    }
 
 
 def _verify_relative_target(out_dir: Path, ref: str) -> None:
@@ -131,26 +128,27 @@ def build_pages(
     out_dir: Path,
     *,
     app_url: str = "",
-    space_url: str = "",
     repo_url: str = DEFAULT_REPO_URL,
     pages_url: str = DEFAULT_PAGES_URL,
 ) -> Path:
     """Build static GitHub Pages bundle and verify all relative links and assets."""
     safe_out_dir = _resolve_safe_dir(out_dir, repo_root)
     canonical_repo = _validate_https_url(repo_url, "repo-url").rstrip("/")
-    raw_target = app_url.strip() or space_url.strip()
-    canonical_space = normalize_hf_space_url(raw_target) if raw_target else canonical_repo
+    raw_app = app_url.strip()
+    canonical_app = _validate_https_url(raw_app, "app-url").rstrip("/") if raw_app else ""
     canonical_pages = _validate_https_url(pages_url or DEFAULT_PAGES_URL, "pages-url")
 
     _clear_directory_contents(safe_out_dir)
 
     pages_src = repo_root / "docs" / "pages"
-    template_html = (pages_src / "index.html").read_text(encoding="utf-8")
-    rendered_html = (
-        template_html.replace("{{HF_SPACE_URL}}", html.escape(canonical_space, quote=True))
-        .replace("{{REPO_URL}}", html.escape(canonical_repo, quote=True))
-        .replace("{{PAGES_URL}}", html.escape(canonical_pages, quote=True))
-    )
+    rendered_html = (pages_src / "index.html").read_text(encoding="utf-8")
+    replacements = {
+        **_resolve_cta_context(canonical_app, canonical_repo),
+        "{{REPO_URL}}": canonical_repo,
+        "{{PAGES_URL}}": canonical_pages,
+    }
+    for placeholder, value in replacements.items():
+        rendered_html = rendered_html.replace(placeholder, html.escape(value, quote=True))
     (safe_out_dir / "index.html").write_text(rendered_html, encoding="utf-8")
     shutil.copy2(pages_src / "styles.css", safe_out_dir / "styles.css")
 
@@ -174,7 +172,6 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build static GitHub Pages site for zkml-emotion.")
     parser.add_argument("--out-dir", type=Path, default=Path("_site"))
     parser.add_argument("--app-url", default="")
-    parser.add_argument("--space-url", default="")
     parser.add_argument("--repo-url", default=DEFAULT_REPO_URL)
     parser.add_argument("--pages-url", default=DEFAULT_PAGES_URL)
     return parser.parse_args(argv)
@@ -189,7 +186,6 @@ def main(argv: list[str] | None = None) -> int:
             repo_root,
             args.out_dir,
             app_url=args.app_url,
-            space_url=args.space_url,
             repo_url=args.repo_url,
             pages_url=args.pages_url,
         )

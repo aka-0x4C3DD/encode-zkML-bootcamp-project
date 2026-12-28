@@ -16,11 +16,11 @@
     <div class="container nav-inner">
       <a class="brand" href="#top">zkml-emotion</a>
       <nav class="nav-links" aria-label="Primary navigation">
-        <a href="#preview">Live UI</a>
+        <a href="#preview">Showcase</a>
         <a href="#backends">Privacy Backends</a>
         <a href="#architecture">Architecture</a>
         <a href="#docs">Documentation</a>
-        <a href="{{HF_SPACE_URL}}">Live Web App</a>
+        <a href="{{NAV_LIVE_LINK_URL}}">{{NAV_LIVE_LINK_LABEL}}</a>
         <a href="{{REPO_URL}}">GitHub</a>
       </nav>
     </div>
@@ -37,17 +37,18 @@
           <strong>TenSEAL CKKS FHE</strong>, <strong>EZKL Halo2/KZG ZKP</strong>, and honest baseline backends.
         </p>
         <div class="hero-actions">
-          <a class="btn btn-primary" href="{{HF_SPACE_URL}}">Launch Live Web App</a>
-          <a class="btn btn-secondary" href="{{REPO_URL}}">View Source on GitHub</a>
+          <a class="btn btn-primary" href="{{PRIMARY_CTA_URL}}">{{PRIMARY_CTA_LABEL}}</a>
+          <a class="btn btn-secondary" href="{{SECONDARY_CTA_URL}}">{{SECONDARY_CTA_LABEL}}</a>
         </div>
       </div>
     </section>
 
     <section id="preview" class="section">
       <div class="container">
-        <h2 class="section-title">Live Web Application</h2>
+        <h2 class="section-title">Capability Showcase &amp; Web Runtime</h2>
         <p class="section-lead">
-          Interactive Flask + Gunicorn web interface running TenSEAL CKKS encrypted classification and EZKL Halo2 proving.
+          Shared <code>AnalysisService</code> pipeline powering both the Streamlit live capability showcase
+          (<code>deploy/streamlit/app.py</code>) and the hardened Flask + Gunicorn container/API runtime.
         </p>
         <figure class="showcase-frame">
           <img
@@ -133,10 +134,11 @@
             </p>
           </article>
           <article class="card">
-            <h3 class="card-heading">Hardened Runtime</h3>
+            <h3 class="card-heading">Dual Showcase &amp; API Runtime</h3>
             <p class="card-body">
-              Multi-stage digest-pinned <code>python:3.14-slim</code> container with hash-verified wheels,
-              <code>CSRFProtect</code>, <code>Flask-Limiter</code>, strict CSP, and single-worker Gunicorn coherence.
+              Serves a public Streamlit capability showcase (<code>deploy/streamlit/app.py</code>) alongside
+              a digest-pinned <code>python:3.14-slim</code> Flask + Gunicorn container with
+              <code>CSRFProtect</code>, <code>Flask-Limiter</code>, and strict CSP.
             </p>
           </article>
         </div>
@@ -147,9 +149,9 @@
       <div class="container">
         <h2 class="section-title">Documentation, Security &amp; Licensing</h2>
         <ul class="link-list">
-          <li><a href="{{HF_SPACE_URL}}">Live Web Application</a></li>
+          <li><a href="{{NAV_LIVE_LINK_URL}}">{{NAV_LIVE_LINK_LABEL}}</a></li>
           <li><a href="{{REPO_URL}}">GitHub Repository</a></li>
-          <li><a href="https://github.com/aka-0x4C3DD/encode-zkML-bootcamp-project/blob/main/docs/PACKAGING.md">Packaging &amp; SBOM Guide</a></li>
+          <li><a href="{{REPO_URL}}/blob/main/docs/PACKAGING.md">Packaging &amp; SBOM Guide</a></li>
           <li><a href="SECURITY.md">Security Policy &amp; Threat Model</a></li>
           <li><a href="THIRD_PARTY_NOTICES.md">Third-Party Notices</a></li>
           <li><a href="LICENSE.txt">Unlicense Dedication</a></li>

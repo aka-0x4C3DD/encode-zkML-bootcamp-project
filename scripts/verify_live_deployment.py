@@ -202,7 +202,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI options for verifying live deployment readiness."""
     parser = argparse.ArgumentParser(description="Verify live deployment health and headers.")
     parser.add_argument("--app-url", default=os.environ.get("LIVE_APP_URL", ""))
-    parser.add_argument("--hook-url", default=os.environ.get("LEAPCELL_DEPLOY_HOOK_URL", ""))
+    parser.add_argument("--hook-url", default=os.environ.get("DEPLOY_HOOK_URL", ""))
     parser.add_argument("--expected-sha", default=os.environ.get("EXPECTED_RELEASE_SHA", ""))
     parser.add_argument("--deadline-sec", type=float, default=120.0)
     parser.add_argument("--poll-interval-sec", type=float, default=5.0)

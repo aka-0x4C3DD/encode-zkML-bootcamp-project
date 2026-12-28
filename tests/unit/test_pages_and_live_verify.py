@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 
 import pytest
 
-from scripts import build_pages, verify_live_deployment
+from scripts import build_pages, verify_live_deployment, verify_streamlit_live
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_DIR = REPO_ROOT / ".github" / "workflows"
@@ -29,15 +29,15 @@ def _has_parsed_url(refs: list[str], *, netloc: str, path: str = "", query: str 
     return False
 
 
-def test_build_pages_renders_assets_and_escapes_urls(tmp_path: Path) -> None:
-    """Verify build_pages renders expected HTML links and required static assets."""
+def test_build_pages_renders_live_demo_when_app_url_is_set(tmp_path: Path) -> None:
+    """Verify build_pages renders Launch Live Demo and assets when app_url is set."""
     out_dir = tmp_path / "pages_site"
     rc = build_pages.main(
         [
             "--out-dir",
             str(out_dir),
-            "--space-url",
-            "aka-0x4C3DD/zkml_emotion",
+            "--app-url",
+            "https://zkml-demo.streamlit.app/",
             "--repo-url",
             "https://github.com/aka-0x4C3DD/encode-zkML-bootcamp-project",
             "--pages-url",
@@ -47,10 +47,13 @@ def test_build_pages_renders_assets_and_escapes_urls(tmp_path: Path) -> None:
     assert rc == 0
 
     rendered = (out_dir / "index.html").read_text(encoding="utf-8")
-    assert "{{" not in rendered and "}}" not in rendered and "Launch Live Web App" in rendered
+    assert "{{" not in rendered and "}}" not in rendered
+    assert "Launch Live Demo" in rendered
+    assert "View Source on GitHub" in rendered
+    assert "Live Demo" in rendered
     extractor = build_pages._RelativeLinkExtractor()
     extractor.feed(rendered)
-    assert _has_parsed_url(extractor.refs, netloc="aka-0x4c3dd-zkml-emotion.hf.space")
+    assert _has_parsed_url(extractor.refs, netloc="zkml-demo.streamlit.app")
     assert _has_parsed_url(
         extractor.refs,
         netloc="aka-0x4c3dd.github.io",
@@ -61,11 +64,45 @@ def test_build_pages_renders_assets_and_escapes_urls(tmp_path: Path) -> None:
         assert (out_dir / rel).exists(), f"Missing built Pages artifact: {rel}"
 
 
-def test_build_pages_rejects_missing_assets_and_bad_targets(
+def test_build_pages_renders_honest_repo_links_when_app_url_is_empty(tmp_path: Path) -> None:
+    """Never render Launch Live CTAs pointing to GitHub when LIVE_APP_URL is unset."""
+    out_dir = tmp_path / "pages_unset"
+    rc = build_pages.main(
+        [
+            "--out-dir",
+            str(out_dir),
+            "--app-url",
+            "",
+            "--repo-url",
+            "https://github.com/aka-0x4C3DD/encode-zkML-bootcamp-project",
+        ]
+    )
+    assert rc == 0
+    rendered = (out_dir / "index.html").read_text(encoding="utf-8")
+    assert "{{" not in rendered and "}}" not in rendered
+    assert "Browse Source on GitHub" in rendered
+    assert "Streamlit Entrypoint" in rendered
+    assert "Launch Live" not in rendered
+
+
+def test_build_pages_rejects_leapcell_and_bad_targets(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fail cleanly when output targets escape repo/temp roots or screenshot is missing."""
+    """Reject retired .leapcell.app URLs, unsafe output dirs, and missing assets."""
+    with pytest.raises(ValueError, match="leapcell"):
+        build_pages.build_pages(
+            REPO_ROOT,
+            tmp_path / "leapcell_out",
+            app_url="https://zkml.leapcell.app",
+        )
+    assert (
+        build_pages.main(
+            ["--out-dir", str(tmp_path / "leapcell_cli"), "--app-url", "https://zkml.leapcell.app"]
+        )
+        == 2
+    )
+
     with pytest.raises(ValueError, match="Unsafe output directory"):
         build_pages.build_pages(REPO_ROOT, Path("/etc/pages-escape"))
 
@@ -94,12 +131,12 @@ def test_build_pages_verify_built_site_rejects_broken_link_and_placeholder(tmp_p
 
 def test_verify_live_deployment_validates_https_endpoints_and_redacts_hooks() -> None:
     """Validate strict HTTPS endpoint checks and redacted hook error output."""
-    assert verify_live_deployment.validate_https_endpoint("https://zkml.leapcell.app/") == (
-        "https://zkml.leapcell.app"
+    assert verify_live_deployment.validate_https_endpoint("https://zkml-demo.streamlit.app/") == (
+        "https://zkml-demo.streamlit.app"
     )
     for bad in (
-        "http://zkml.leapcell.app",
-        "https://user:pw@zkml.leapcell.app",
+        "http://zkml-demo.streamlit.app",
+        "https://user:pw@zkml-demo.streamlit.app",
         "https://bad host",
     ):
         with pytest.raises(ValueError):
@@ -151,19 +188,20 @@ def test_verify_live_deployment_polls_health_checks_headers_and_triggers_hook(
     gh_out = tmp_path / "out.txt"
     monkeypatch.setenv("GITHUB_OUTPUT", str(gh_out))
     live = verify_live_deployment.verify_live_deployment(
-        "https://zkml.leapcell.app/",
-        raw_hook_url="https://hooks.leapcell.invalid/trigger",
+        "https://zkml-api.example.invalid/",
+        raw_hook_url="https://hooks.example.invalid/trigger",
         expected_sha="abcdef1234567890",
         deadline_sec=30.0,
         poll_interval_sec=0.0,
     )
-    assert live == "https://zkml.leapcell.app"
-    assert gh_out.read_text(encoding="utf-8") == "app_url=https://zkml.leapcell.app\n"
-    assert calls[0] == ("POST", "https://hooks.leapcell.invalid/trigger")
-    assert calls[-1] == ("GET", "https://zkml.leapcell.app/")
+    assert live == "https://zkml-api.example.invalid"
+    assert gh_out.read_text(encoding="utf-8") == "app_url=https://zkml-api.example.invalid\n"
+    assert calls[0] == ("POST", "https://hooks.example.invalid/trigger")
+    assert calls[-1] == ("GET", "https://zkml-api.example.invalid/")
     with pytest.raises(ValueError, match="--expected-sha"):
         verify_live_deployment.verify_live_deployment(
-            "https://zkml.leapcell.app/", raw_hook_url="https://hooks.leapcell.invalid/trigger"
+            "https://zkml-api.example.invalid/",
+            raw_hook_url="https://hooks.example.invalid/trigger",
         )
 
 
@@ -217,6 +255,200 @@ def test_verify_live_deployment_symlink_guards_and_release_matching(
     assert not verify_live_deployment._release_matches("abcdef123456", "a")
 
 
+def test_verify_streamlit_live_cli_and_url_validation() -> None:
+    """Validate Streamlit browser verifier CLI options and target URL rules."""
+    args = verify_streamlit_live.parse_args(
+        [
+            "--url",
+            "https://zkml-demo.streamlit.app/",
+            "--start-local",
+            "--check-flask",
+            "--headed=false",
+            "--timeout-sec",
+            "45",
+        ]
+    )
+    assert args.url == "https://zkml-demo.streamlit.app/"
+    assert args.start_local is True
+    assert args.check_flask is True
+    assert args.headed is False
+    assert args.timeout_sec == 45.0
+    assert verify_streamlit_live.parse_args(["--headed"]).headed is True
+
+    assert (
+        verify_streamlit_live.validate_target_url("https://zkml-demo.streamlit.app/")
+        == "https://zkml-demo.streamlit.app"
+    )
+    assert verify_streamlit_live.validate_target_url("http://127.0.0.1:8501/") == (
+        "http://127.0.0.1:8501"
+    )
+    for bad in (
+        "http://zkml-demo.streamlit.app",
+        "https://zkml.leapcell.app",
+        "https://user:pass@zkml-demo.streamlit.app",
+        "https://bad host.streamlit.app",
+        "",
+    ):
+        with pytest.raises(ValueError):
+            verify_streamlit_live.validate_target_url(bad)
+
+
+def test_verify_streamlit_live_browser_discovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Chromium discovery honors explicit path, env var, system path, and fallback."""
+    explicit_bin = tmp_path / "custom-chromium"
+    explicit_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    explicit_bin.chmod(0o755)
+    env_bin = tmp_path / "env-chromium"
+    env_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    env_bin.chmod(0o755)
+
+    monkeypatch.setenv("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH", str(env_bin))
+    assert verify_streamlit_live.discover_chromium_executable(str(explicit_bin)) == str(
+        explicit_bin
+    )
+    assert verify_streamlit_live.discover_chromium_executable() == str(env_bin)
+
+    with pytest.raises(FileNotFoundError):
+        verify_streamlit_live.discover_chromium_executable(str(tmp_path / "missing-browser"))
+
+    monkeypatch.delenv("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH", raising=False)
+    monkeypatch.setattr(
+        verify_streamlit_live.Path,
+        "is_file",
+        lambda self: False,
+    )
+    monkeypatch.setattr(
+        verify_streamlit_live.shutil,
+        "which",
+        lambda name: "/usr/bin/chromium" if name == "chromium" else None,
+    )
+    assert verify_streamlit_live.discover_chromium_executable() == "/usr/bin/chromium"
+
+    monkeypatch.setattr(verify_streamlit_live.shutil, "which", lambda _name: None)
+    assert verify_streamlit_live.discover_chromium_executable() is None
+
+
+def test_verify_streamlit_live_wake_and_parity_helpers() -> None:
+    """Verify Streamlit wake-button handling, score parsing, and numerical parity checks."""
+    assert verify_streamlit_live.is_wake_button_text("Yes, get this app back up!")
+    assert not verify_streamlit_live.is_wake_button_text("Analyse text")
+
+    class _FakeLocator:
+        def __init__(self, visible: bool) -> None:
+            self._visible = visible
+            self.clicked = False
+            self.first = self
+
+        def count(self) -> int:
+            return 1 if self._visible else 0
+
+        def is_visible(self, timeout: int = 0) -> bool:
+            del timeout
+            return self._visible
+
+        def click(self, timeout: int = 0) -> None:
+            del timeout
+            self.clicked = True
+
+    class _FakePage:
+        def __init__(self, visible: bool) -> None:
+            self.locator_obj = _FakeLocator(visible)
+
+        def get_by_role(self, role: str, *, name: str) -> _FakeLocator:
+            assert role == "button"
+            assert name == verify_streamlit_live.WAKE_BUTTON_TEXT
+            return self.locator_obj
+
+        def wait_for_timeout(self, ms: int) -> None:
+            del ms
+
+    awake_page = _FakePage(visible=False)
+    assert verify_streamlit_live.maybe_wake_streamlit_app(awake_page) is False
+
+    sleeping_page = _FakePage(visible=True)
+    assert verify_streamlit_live.maybe_wake_streamlit_app(sleeping_page) is True
+    assert sleeping_page.locator_obj.clicked is True
+
+    expected = {
+        "anger": 0.05,
+        "disgust": 0.02,
+        "fear": 0.03,
+        "joy": 0.70,
+        "neutral": 0.10,
+        "sadness": 0.04,
+        "surprise": 0.06,
+    }
+    percent_table = "\n".join(f"{label}  {val * 100:.1f}%" for label, val in expected.items())
+    parsed = verify_streamlit_live.parse_emotion_scores_from_text(percent_table)
+    assert verify_streamlit_live.check_emotion_scores_parity(parsed, expected) == []
+    drifted = {**parsed, "joy": 12.0}
+    mismatches = verify_streamlit_live.check_emotion_scores_parity(drifted, expected)
+    assert len(mismatches) == 1 and "joy" in mismatches[0]
+
+
+def test_verify_streamlit_live_mode_disclosure_and_bluesky_locator() -> None:
+    """Verify Actual Processing Mode check and Bluesky label-based input locator."""
+    verify_streamlit_live._assert_actual_processing_mode(
+        "Processing mode\nPlaintext Baseline [Available]\n"
+        "Actual Processing Mode: Plaintext Baseline (unverified) — runs direct NumPy."
+    )
+    with pytest.raises(AssertionError, match="Actual Processing Mode"):
+        verify_streamlit_live._assert_actual_processing_mode("Plaintext Baseline [Available]")
+
+    class _FakeInputPage:
+        def __init__(self, label_count: int) -> None:
+            self._label_count = label_count
+
+        def get_by_label(self, label: str) -> object:
+            assert label == "Topic or question"
+            return type(
+                "L",
+                (),
+                {"count": lambda _s: self._label_count, "first": "labeled_input"},
+            )()
+
+        def locator(self, selector: str) -> object:
+            assert selector == 'input[type="text"]'
+            return type("L", (), {"first": "fallback_input"})()
+
+    assert verify_streamlit_live._locate_bluesky_query_input(_FakeInputPage(1)) == "labeled_input"
+    assert verify_streamlit_live._locate_bluesky_query_input(_FakeInputPage(0)) == "fallback_input"
+
+    with pytest.raises(AssertionError, match="Expected 7 parsed emotion scores"):
+        verify_streamlit_live._verify_local_python_parity("hello", {"joy": 90.0})
+
+    table_rows = [
+        ["", "Emotion", "Score (%)", "Dominant Count"],
+        ["0", "Anger", "5.0", "0"],
+        ["1", "Disgust", "2.0%", "0"],
+        ["2", "Fear", "3.0", "0"],
+        ["3", "Joy", "70.0", "1"],
+        ["4", "Neutral", "10.0", "0"],
+        ["5", "Sadness", "4.0", "0"],
+        ["6", "Surprise", "6.0", "0"],
+    ]
+    parsed_table = verify_streamlit_live.parse_emotion_scores_from_table_rows(table_rows)
+    assert len(parsed_table) == 7 and parsed_table["joy"] == 70.0
+    assert (
+        verify_streamlit_live.check_emotion_scores_parity(
+            parsed_table,
+            {
+                "anger": 0.05,
+                "disgust": 0.02,
+                "fear": 0.03,
+                "joy": 0.70,
+                "neutral": 0.10,
+                "sadness": 0.04,
+                "surprise": 0.06,
+            },
+        )
+        == []
+    )
+
+
 def _extract_uses_values(workflow_text: str) -> list[str]:
     """Extract all GitHub Actions `uses:` targets from a workflow YAML file."""
     return [
@@ -226,18 +458,14 @@ def _extract_uses_values(workflow_text: str) -> list[str]:
     ]
 
 
+def test_leapcell_workflow_is_deleted() -> None:
+    """Confirm retired deploy-leapcell.yml workflow has been removed."""
+    assert not (WORKFLOW_DIR / "deploy-leapcell.yml").exists()
+
+
 @pytest.mark.parametrize(
-    ("filename", "env_name", "required_snippets"),
+    ("filename", "env_name", "required_snippets", "forbidden_snippets"),
     [
-        (
-            "deploy-leapcell.yml",
-            "leapcell-hobby",
-            (
-                "persist-credentials: false",
-                "name: leapcell-hobby",
-                "scripts/verify_live_deployment.py",
-            ),
-        ),
         (
             "deploy-hf-space.yml",
             "huggingface-spaces",
@@ -246,6 +474,7 @@ def _extract_uses_values(workflow_text: str) -> list[str]:
                 "name: huggingface-spaces",
                 "scripts/hf_space.py deploy",
             ),
+            ("leapcell",),
         ),
         (
             "deploy-pages.yml",
@@ -255,7 +484,9 @@ def _extract_uses_values(workflow_text: str) -> list[str]:
                 "name: github-pages",
                 "scripts/build_pages.py",
                 "--app-url",
+                "LIVE_APP_URL",
             ),
+            ("HF_SPACE_URL", "leapcell"),
         ),
     ],
 )
@@ -263,6 +494,7 @@ def test_deployment_workflows_are_sha_pinned_and_environment_wired(
     filename: str,
     env_name: str,
     required_snippets: tuple[str, ...],
+    forbidden_snippets: tuple[str, ...],
 ) -> None:
     """Verify deploy workflows pin all actions to 40-char SHAs and wire environments."""
     content = (WORKFLOW_DIR / filename).read_text(encoding="utf-8")
@@ -273,3 +505,5 @@ def test_deployment_workflows_are_sha_pinned_and_environment_wired(
     assert f"name: {env_name}" in content
     for snippet in required_snippets:
         assert snippet in content, f"Missing {snippet!r} in {filename}"
+    for forbidden in forbidden_snippets:
+        assert forbidden.lower() not in content.lower(), f"Forbidden {forbidden!r} in {filename}"

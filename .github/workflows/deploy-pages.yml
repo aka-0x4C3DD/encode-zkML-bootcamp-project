@@ -32,15 +32,13 @@ jobs:
       - name: Build static GitHub Pages site
         env:
           RAW_LIVE_URL: ${{ vars.LIVE_APP_URL }}
-          RAW_SPACE_URL: ${{ vars.HF_SPACE_URL }}
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
           PAGES_URL: ${{ steps.pages.outputs.base_url }}
         run: |
           set -euo pipefail
-          TARGET_APP="${RAW_LIVE_URL:-${RAW_SPACE_URL:-$REPO_URL}}"
           python3 scripts/build_pages.py \
             --out-dir _site \
-            --app-url "$TARGET_APP" \
+            --app-url "$RAW_LIVE_URL" \
             --repo-url "$REPO_URL" \
             --pages-url "$PAGES_URL"
 
