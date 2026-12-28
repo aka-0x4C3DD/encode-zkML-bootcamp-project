@@ -30,6 +30,11 @@ class PostFetcher(Protocol):
         """Return True if Bluesky accepts the supplied credentials."""
 
 
+_DEFAULT_PUBLIC_FEED_URI = (
+    "at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.generator/whats-hot"
+)
+
+
 class BlueskyClient:
     """Thread-safe Bluesky search client using public AppView when unauthenticated."""
 
@@ -120,12 +125,46 @@ class BlueskyClient:
         seen_texts: set[str] = set()
         for idx, query in enumerate(queries):
             target = fetch_budget if idx == 0 else per_query
-            batch = self._fetch_query_batch(client, query, target, idx == 0, bool(deduped))
+            try:
+                batch = self._fetch_query_batch(client, query, target, idx == 0, bool(deduped))
+            except ExternalServiceError as exc:
+                if credentials is None and not deduped:
+                    return self._fallback_public_feed(client, fetch_budget, exc)
+                raise
             if self._append_unique_posts(batch, deduped, seen_texts, fetch_budget):
                 return deduped
             if idx == 0 and len(deduped) >= limit:
                 break
 
+        return deduped
+
+    def _fallback_public_feed(
+        self,
+        client: Any,
+        fetch_budget: int,
+        original_exc: ExternalServiceError,
+    ) -> list[PostRecord]:
+        """Fall back to public Bluesky AppView whats-hot feed when searchPosts is blocked."""
+        feed_api = getattr(getattr(getattr(client, "app", None), "bsky", None), "feed", None)
+        get_feed = getattr(feed_api, "get_feed", None)
+        if not callable(get_feed):
+            raise original_exc
+        params = {"feed": _DEFAULT_PUBLIC_FEED_URI, "limit": min(fetch_budget, 100)}
+        try:
+            try:
+                response = get_feed(params=params, timeout=self._timeout_sec)
+            except TypeError:
+                response = get_feed(params=params)
+        except Exception:
+            logger.warning("Bluesky public feed fallback failed after search_posts error.")
+            raise original_exc from None
+
+        raw_feed = getattr(response, "feed", None) or []
+        posts = _extract_posts_from_items([getattr(entry, "post", None) for entry in raw_feed])
+        deduped: list[PostRecord] = []
+        self._append_unique_posts(posts, deduped, set(), fetch_budget)
+        if not deduped:
+            raise original_exc
         return deduped
 
     def _create_session_client(self, credentials: tuple[str, str] | None) -> Any:
@@ -180,6 +219,11 @@ class BlueskyClient:
 def _extract_posts(response: Any) -> list[PostRecord]:
     """Normalize ATProto search_posts response objects into PostRecord items."""
     raw_posts = getattr(response, "posts", None) or []
+    return _extract_posts_from_items(raw_posts)
+
+
+def _extract_posts_from_items(raw_posts: list[Any]) -> list[PostRecord]:
+    """Normalize a sequence of ATProto post objects into PostRecord items."""
     extracted: list[PostRecord] = []
     for post in raw_posts:
         record = getattr(post, "record", None)

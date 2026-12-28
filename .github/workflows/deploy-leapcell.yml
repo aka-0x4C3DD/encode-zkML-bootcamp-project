@@ -1,0 +1,38 @@
+name: Deploy Leapcell Hobby
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: leapcell-hobby
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: ${{ vars.LIVE_APP_URL != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: leapcell-hobby
+      url: ${{ steps.verify.outputs.app_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Trigger optional hook and verify live Leapcell deployment
+        id: verify
+        env:
+          LIVE_APP_URL: ${{ vars.LIVE_APP_URL }}
+          LEAPCELL_DEPLOY_HOOK_URL: ${{ secrets.LEAPCELL_DEPLOY_HOOK_URL }}
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_live_deployment.py \
+            --app-url "$LIVE_APP_URL" \
+            --github-output "$GITHUB_OUTPUT"

@@ -321,3 +321,48 @@ def test_cli_serve_does_not_eagerly_construct_service(
     assert cli_main(["serve", "--host", "127.0.0.1", "--port", "5055"]) == 0
     assert constructed == 0
     assert seen_calls == [("127.0.0.1", 5055, False)]
+
+
+def test_sync_ui_mode_and_server_bluesky_credential_fallback(tmp_path: Path) -> None:
+    """Serve sync HTTP 200 results in sync_ui mode and apply fallback Bluesky credentials."""
+
+    class _CredSpyFetcher(FakePostFetcher):
+        def __init__(self) -> None:
+            super().__init__()
+            self.seen_credentials: list[tuple[str, str] | None] = []
+
+        def search(self, query_plan, limit=20, credentials=None):
+            self.seen_credentials.append(credentials)
+            return super().search(query_plan, limit=limit, credentials=credentials)
+
+    spec = make_synthetic_head_spec(tmp_path)
+    spy_fetcher = _CredSpyFetcher()
+    cfg = Settings(
+        env="testing",
+        base_dir=tmp_path,
+        runtime_dir=tmp_path / "rt",
+        privacy_backend="fhe",
+        sync_ui=True,
+        bluesky_username="bot.bsky.social",
+        bluesky_app_password="fallback-app-password",  # noqa: S106  # nosec B106
+        rate_limit_enabled=False,
+        min_similarity=-1.0,
+    )
+    svc = AnalysisService(settings=cfg, classifier=FakeEmotionClassifier(spec), fetcher=spy_fetcher)
+    svc.prepare_backend("fhe")
+    client = create_app(settings=cfg, service=svc).test_client()
+
+    html = client.get("/").get_data(as_text=True)
+    assert '<meta name="zkml-sync-ui" content="true">' in html
+    resp = client.post(
+        "/api/v1/analyze",
+        json={"question": "ethereum zkml", "limit": 2, "privacy_backend": "fhe"},
+        headers={"X-CSRFToken": extract_csrf_token(html)},
+    )
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["privacy"]["mode"] == "fhe"
+    assert body["privacy"]["verified"] is True
+    assert "job_id" not in body
+    assert spy_fetcher.seen_credentials == [("bot.bsky.social", "fallback-app-password")]
+    assert "fallback-app-password" not in repr(cfg)

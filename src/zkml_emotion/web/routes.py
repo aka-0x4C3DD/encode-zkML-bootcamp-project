@@ -73,6 +73,7 @@ def index() -> str:
         default_backend=settings.privacy_backend,
         classifier_profile=settings.classifier_profile,
         max_zkp_posts=settings.max_zkp_posts,
+        sync_ui=settings.sync_ui,
     )
 
 
@@ -113,9 +114,23 @@ def health() -> tuple[Response, int]:
     )
 
 
+def _resolve_analyze_credentials(
+    req: AnalyzeRequest,
+    settings: Any,
+) -> tuple[str, str] | None:
+    """Resolve user-supplied Bluesky credentials with optional configured fallback."""
+    if req.username and req.password:
+        return (req.username, req.password)
+    cfg_user = str(getattr(settings, "bluesky_username", "") or "").strip()
+    cfg_pass = str(getattr(settings, "bluesky_app_password", "") or "")
+    if cfg_user and cfg_pass:
+        return (cfg_user, cfg_pass)
+    return None
+
+
 @web_bp.route("/api/v1/analyze", methods=["POST"])
 def analyze_v1() -> tuple[Response, int]:
-    """Validate request and submit bounded async emotion-analysis job."""
+    """Validate request and submit bounded async or synchronous emotion-analysis job."""
     try:
         req = AnalyzeRequest.model_validate(_extract_payload())
     except PydanticValidationError:
@@ -123,9 +138,9 @@ def analyze_v1() -> tuple[Response, int]:
 
     state = _state()
     service = state.get_service()
-    creds = (req.username, req.password) if req.username and req.password else None
+    creds = _resolve_analyze_credentials(req, state.settings)
 
-    if request.args.get("wait") == "true":
+    if request.args.get("wait") == "true" or state.settings.sync_ui:
         return _execute_sync_analysis(service, req, creds)
 
     runner = state.get_job_runner()

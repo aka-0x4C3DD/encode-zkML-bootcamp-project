@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import secrets
 import sys
 from pathlib import Path
 from typing import Literal
 
 from packaging.version import InvalidVersion, Version
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from zkml_emotion.domain.exceptions import ConfigurationError
@@ -19,6 +20,7 @@ from zkml_emotion.domain.models import ClassifierProfile, PrivacyMode
 logger = logging.getLogger(__name__)
 
 _PACKAGE_REPO_ROOT = Path(__file__).resolve().parents[2]
+_EMBED_ORIGIN_RE = re.compile(r"^https://[A-Za-z0-9.-]+(?::\d{1,5})?$")
 
 
 def _resolve_default_base_dir() -> Path:
@@ -39,7 +41,7 @@ class Settings(BaseSettings):
     )
 
     env: Literal["development", "testing", "production"] = "development"
-    secret_key: str | None = None
+    secret_key: str | None = Field(default=None, repr=False)
     base_dir: Path = Field(default_factory=_resolve_default_base_dir)
     runtime_dir: Path | None = None
 
@@ -62,12 +64,35 @@ class Settings(BaseSettings):
 
     bluesky_public_appview: str = "https://public.api.bsky.app"
     bluesky_timeout_sec: float = Field(default=10.0, ge=1.0, le=60.0)
+    bluesky_username: str = ""
+    bluesky_app_password: str = Field(default="", repr=False)
 
     flask_host: str = "127.0.0.1"
     flask_port: int = Field(default=5000, ge=1, le=65535)
     flask_debug: bool = False
     session_cookie_secure: bool = False
+    trust_proxy_headers: bool = False
+    allow_embed_origin: str | None = None
+    sync_ui: bool = False
     rate_limit_enabled: bool = True
+
+    @field_validator("allow_embed_origin", mode="before")
+    @classmethod
+    def _validate_allow_embed_origin(cls, value: object) -> str | None:
+        """Normalize and validate an optional HTTPS iframe embed origin."""
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("allow_embed_origin must be an HTTPS origin string.")
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if not _EMBED_ORIGIN_RE.fullmatch(cleaned):
+            raise ValueError(
+                "allow_embed_origin must match ^https://[A-Za-z0-9.-]+(?::\\d{1,5})?$ "
+                "without path, query, or trailing slash."
+            )
+        return cleaned
 
     job_workers: int = Field(default=2, ge=1, le=8)
     max_queued_jobs: int = Field(default=16, ge=1, le=128)
@@ -97,6 +122,13 @@ class Settings(BaseSettings):
 
     def validate_security(self) -> str:
         """Validate environment security invariants and return the active Flask secret key."""
+        if self.allow_embed_origin and not (
+            self.session_cookie_secure or self.env == "production"
+        ):
+            raise ConfigurationError(
+                "ZKML_ALLOW_EMBED_ORIGIN requires secure session cookies "
+                "(ZKML_ENV=production or ZKML_SESSION_COOKIE_SECURE=true)."
+            )
         if self.env == "production":
             if self.flask_debug:
                 raise ConfigurationError("ZKML_FLASK_DEBUG cannot be enabled in production.")
