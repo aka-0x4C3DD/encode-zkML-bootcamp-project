@@ -22,3 +22,7 @@ jobs:
         uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           fail-on-severity: moderate
+          # Temporary exception documented in SECURITY.md: pillow 13.0.0
+          # (GHSA-rr9w-vmjp-9cg9 / CVE-2026-137940) has fix_versions: [] on PyPI
+          # and affects only unused PIL.ImageMath TIFF mode-I arithmetic.
+          allow-ghsas: GHSA-rr9w-vmjp-9cg9

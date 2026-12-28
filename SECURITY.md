@@ -35,3 +35,12 @@ Maintainers aim to acknowledge private reports within **72 hours**, validate imp
   - `create_app()` in [`src/zkml_emotion/web/__init__.py`](src/zkml_emotion/web/__init__.py) enforces `CSRFProtect`, `HttpOnly` / `SameSite=Lax` / `Secure` cookies, strict `Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Flask-Limiter` rate limits, paired with `.textContent`-only DOM rendering in [`src/zkml_emotion/web/static/js/app.js`](src/zkml_emotion/web/static/js/app.js).
   - [`src/zkml_emotion/io_safe.py`](src/zkml_emotion/io_safe.py) enforces `os.path.realpath` and `os.path.commonpath` directory containment for serialized artifacts.
   - Bluesky authentication uses `ZKML_BLUESKY_APP_PASSWORD` or `--prompt-password` rather than exposing passwords in CLI process arguments, and Hugging Face model downloads pin commit `revision=` SHAs.
+
+## Dependency Vulnerability Exceptions
+
+Temporary exceptions are tracked transparently here and revisited when upstream releases a patched version:
+
+- **`pillow==13.0.0` (`CVE-2026-137940` / `GHSA-rr9w-vmjp-9cg9`, medium severity):**
+  - **Upstream status:** Unpatched (`fix_versions: []` on PyPI at the time of recording).
+  - **Exposure & impact assessment:** Affects only `PIL.ImageMath` TIFF mode-`I` arithmetic, which is unused by `zkml_emotion` and `deploy/streamlit/`. Production Flask/CLI dependencies (`requirements.txt`) do not include `pillow`; it enters solely as a transitive dependency of `streamlit` (`deploy/streamlit/requirements.txt` and the `dev` dependency group).
+  - **CI controls:** Audited explicitly via `--ignore-vuln CVE-2026-137940` in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (for `.venv` and `deploy/streamlit/requirements.txt`) and `allow-ghsas: GHSA-rr9w-vmjp-9cg9` in [`.github/workflows/dependency-review.yml`](.github/workflows/dependency-review.yml), while `requirements.txt` continues to be scanned without exceptions and all other `moderate`+ advisories remain blocking.

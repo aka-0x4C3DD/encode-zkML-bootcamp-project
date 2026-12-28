@@ -16,20 +16,22 @@
 [![CodeFactor](https://www.codefactor.io/repository/github/aka-0x4c3dd/encode-zkML-bootcamp-project/badge)](https://www.codefactor.io/repository/github/aka-0x4c3dd/encode-zkML-bootcamp-project)
 [![Codacy](https://img.shields.io/badge/Codacy-Static_Analysis-24292e?logo=codacy&logoColor=white)](https://app.codacy.com/gh/aka-0x4C3DD/encode-zkML-bootcamp-project)
 
-[Architecture](#architecture) · [Privacy Model](#privacy-and-verification-model) · [Quick Start](#quick-start) · [CLI & HTTP API](#cli-and-http-api) · [Configuration](#configuration) · [Security & Quality](#security-controls-and-quality-gates) · [Packaging](#packaging--distribution) · [License](#license)
+[Architecture](#architecture) · [Live Showcase](#option-d-streamlit-live-capability-showcase) · [Privacy Model](#privacy-and-verification-model) · [Quick Start](#quick-start) · [CLI & HTTP API](#cli-and-http-api) · [Configuration](#configuration) · [Security & Quality](#security-controls-and-quality-gates) · [Packaging](#packaging--distribution) · [License](#license)
 
 </div>
 
-`zkml-emotion` (`v1.0.0`) fetches and semantically reranks public Bluesky posts for a user question, encodes text into fixed-width vectors, and executes 7-class Ekman emotion classification (`anger`, `disgust`, `fear`, `joy`, `neutral`, `sadness`, `surprise`) across four explicit privacy modes: **TenSEAL CKKS FHE** (`fhe`), **EZKL Halo2/KZG ZKP** (`zkp`), **Plaintext baseline** (`plaintext`), and **Mock ZK** (`mock_zk`).
+`zkml-emotion` (`v1.0.0`) fetches and semantically reranks public Bluesky posts for a user question (or analyses visitor-entered text directly), encodes text into fixed-width vectors, and executes 7-class Ekman emotion classification (`anger`, `disgust`, `fear`, `joy`, `neutral`, `sadness`, `surprise`) across four explicit privacy modes: **TenSEAL CKKS FHE** (`fhe`), **EZKL Halo2/KZG ZKP** (`zkp`), **Plaintext baseline** (`plaintext`), and **Mock ZK** (`mock_zk`).
 
-- **Live Deployments:** [GitHub Pages Showcase](https://aka-0x4c3dd.github.io/encode-zkML-bootcamp-project/) · [GitHub Environments & Deployments](https://github.com/aka-0x4C3DD/encode-zkML-bootcamp-project/deployments) (`leapcell-hobby` & `github-pages`)
+- **Showcase & Entry Points:** [GitHub Pages Entry Point](https://aka-0x4c3dd.github.io/encode-zkML-bootcamp-project/) · [Streamlit Showcase Entrypoint](deploy/streamlit/app.py) · [GitHub Environments & Deployments](https://github.com/aka-0x4C3DD/encode-zkML-bootcamp-project/deployments) (`github-pages`)
 
 > [!IMPORTANT]
 > **Honest Cryptographic & Privacy Boundaries**
 >
-> - **Single-node vs. Split-Client FHE (`fhe`)**: In single-node CLI/web mode, the server fetches **public** Bluesky posts and separates `FHEClientKeyring` (secret key, `0600`) from `FHEPublicEvaluator` (public context only, zero `.decrypt()` calls). In **Split-Client FHE** (`GET /api/v1/fhe/public-info`, `POST /api/v1/fhe/classify`), raw features and secret keys never leave the caller.
+> - **Single-node vs. Split-Client FHE (`fhe`)**: In single-node CLI/web mode, the server fetches **public** Bluesky posts and separates `FHEClientKeyring` (secret key, `0600`) from `FHEPublicEvaluator` (public context only, zero `.decrypt()` calls). In **Split-Client FHE** (`GET /api/v1/fhe/public-info`, `POST /api/v1/fhe/classify`) and Streamlit ephemeral FHE (`deploy/streamlit/runtime.py`), raw features and secret keys are never held by the public evaluator (`eval_ctx.is_private() == False`), and Streamlit discards each request's keyring immediately after decrypting.
 > - **Verifiable Head Scope (`zkp`)**: `EZKLBackend` proves and verifies **only** the compact `[1, D] -> [1, 7]` classification head (`proof_scope: "classification_head_only"`), capped at `ZKML_MAX_ZKP_POSTS` (`8` default, `1..10`) per job. Bluesky retrieval, semantic reranking, and feature extraction run outside the Halo2 circuit.
-> - **Honest Non-Verifying Modes (`plaintext`, `mock_zk`)**: Both explicitly report `verified: false` (and `is_mock: true` for `mock_zk`) across CLI output, SVG charts, and API JSON responses.
+> - **Honest Non-Verifying Modes (`plaintext`, `mock_zk`)**: Both explicitly report `verified: false` (and `is_mock: true` for `mock_zk`) across CLI output, Streamlit/Flask UIs, SVG charts, and API JSON responses.
+
+![zkml-emotion Streamlit Live Capability Showcase — Plaintext Baseline Text Analysis](screenshots/ui-streamlit-showcase.png)
 
 ![zkml-emotion Live Web UI — Verified TenSEAL CKKS FHE Analysis](screenshots/ui-live-analysis.png)
 
@@ -39,20 +41,22 @@
 
 ```mermaid
 flowchart TB
-    subgraph EP["Entrypoints (CLI & Web)"]
+    subgraph EP["Entrypoints (Streamlit, Flask & CLI)"]
+        STUI["Streamlit Showcase (deploy/streamlit/app.py)"]
         CLI["zkml-emotion CLI (export-model, prepare-backend, analyze, serve)"]
         WEB["Flask + Gunicorn Web UI (create_app, CSRFProtect, app.js)"]
         SPLIT["Split-Client FHE Caller (public-info & classify)"]
     end
 
-    subgraph ORCH["Orchestration (Single-Worker In-Memory)"]
-        SVC["AnalysisService (services/pipeline.py)"]
+    subgraph ORCH["Orchestration (Single-Source AnalysisService)"]
+        STRT["Streamlit Runtime (deploy/streamlit/runtime.py, bounded concurrency)"]
+        SVC["AnalysisService (analyze_question & analyze_texts)"]
         JOBS["JobRunner (ThreadPoolExecutor: max_workers=2, max_queued=16)"]
     end
 
     subgraph ML["Ingestion & ML Pipeline"]
         QB["BlueskyQueryBuilder (BM25 + tech acronyms, zero spaCy)"]
-        BSKY["BlueskyClient (atproto, public.api.bsky.app, retries=2)"]
+        BSKY["BlueskyClient (atproto, public.api.bsky.app, public_feed_fallback)"]
         RERANK["SemanticPostReranker (cosine similarity >= 0.12, min_keep=3)"]
         ENC["EmotionClassifier (PotionEmotionClassifier / TransformerEmotionClassifier)"]
         HEAD["ClassificationHeadSpec + ONNX Exporter (opset 14, ORT parity)"]
@@ -71,9 +75,9 @@ flowchart TB
         LOG["SecretRedactingFilter (logging_config.py)"]
     end
 
+    STUI --> STRT --> SVC
     CLI --> SVC
-    WEB --> JOBS
-    JOBS --> SVC
+    WEB --> JOBS --> SVC
     SPLIT -->|"GET /api/v1/fhe/public-info & POST /api/v1/fhe/classify"| WEB
     WEB -->|"Split-Client FHE"| SVC
 
@@ -83,12 +87,35 @@ flowchart TB
     SVC -->|"plaintext"| BASE
     SVC -->|"mock_zk"| MOCK
 
+    STRT -->|"ephemeral FHEClientKeyring + evaluate_split_client_fhe"| FHE
     SVC -->|"FHEPublicEvaluator"| FHE
     HEAD --> IO
     FHE --> IO
     ZKP --> IO
     IO --> ART
     SVC -.-> LOG
+```
+
+### Streamlit Live Showcase Sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Visitor as Visitor Browser (Desktop or Mobile)
+    participant App as Streamlit UI (deploy/streamlit/app.py)
+    participant Rt as Streamlit Runtime (deploy/streamlit/runtime.py)
+    participant Svc as AnalysisService (Cached Resource)
+    participant Eval as Plaintext / Ephemeral FHE / EZKL
+
+    Visitor->>App: Submit Analyse text or Search Bluesky with mode selection
+    App->>Rt: run_text_analysis(...) or run_bluesky_analysis(...)
+    Rt->>Rt: Validate mode flag, bounds, and BoundedSemaphore(1) slot
+    Rt->>Svc: analyze_texts(...) or analyze_question(...)
+    Svc->>Eval: Execute plaintext, ephemeral Split-Client FHE, or spawn EZKL ZKP
+    Eval-->>Svc: Logits + honest privacy metadata (verified, privacy_boundary)
+    Svc-->>Rt: AnalysisResult (data_source: user_text, bluesky_search, or bluesky_public_feed_fallback)
+    Rt-->>App: Sanitized result dict + telemetry (elapsed_ms, peak_rss_mb)
+    App-->>Visitor: Render 7-emotion Altair chart, native table, data source, and Actual Processing Mode
 ```
 
 ### Split-Client CKKS FHE Sequence
@@ -203,16 +230,25 @@ sequenceDiagram
 │           └── templates/index.html         # Bootstrap 5.3.3, Font Awesome 6.5.2, Chart.js 4.4.4 (SRI)
 ├── .agents/templates/                       # Sanitized MCP, skill manifest & agent env templates
 ├── .devcontainer/                           # Dev container definition (Dockerfile.dev, devcontainer.json)
-├── docs/PACKAGING.md                        # 4-layer packaging, SBOM/checksum QA & external requirements
+├── .streamlit/config.toml                   # Repo-root Streamlit Cloud headless & privacy configuration
+├── deploy/
+│   └── streamlit/                           # Streamlit Community Cloud showcase (app.py, runtime.py, requirements.txt)
+├── docs/
+│   ├── PACKAGING.md                         # 4-layer packaging, SBOM/checksum QA & external requirements
+│   └── pages/                               # Static GitHub Pages source (index.html, styles.css)
 ├── screenshots/
-│   ├── README.md                            # Showcase capture context (1440x2250, viewport, sanitization)
-│   └── ui-live-analysis.png                 # Live TenSEAL CKKS FHE Web UI showcase capture
+│   ├── README.md                            # Showcase capture context (viewports, metrics, sanitization)
+│   ├── ui-live-analysis.png                 # Live TenSEAL CKKS FHE Flask Web UI showcase capture
+│   └── ui-streamlit-showcase.png            # Live Streamlit capability showcase capture
 ├── scripts/
+│   ├── build_pages.py                       # GitHub Pages static site builder (decoupled LIVE_APP_URL)
 │   ├── check-upstream-drift.sh              # Python SSOT, NumPy >=2.5.5, lock/requirements & SHA-pin checks
 │   ├── distill_potion_head.py               # Teacher-student distillation script for potion_emotion_head_v1
 │   ├── generate_sbom.py                     # Deterministic CycloneDX 1.5, SPDX 2.3 & SHA256SUMS generator
 │   ├── install.sh                           # Single-command lifecycle installer (--mode, --update, --uninstall)
-│   └── verify_packaging.py                  # Clean-environment wheel build, venv smoke & upgrade/uninstall QA
+│   ├── verify_live_deployment.py            # Generic HTTPS /health + / header verifier
+│   ├── verify_packaging.py                  # Clean-environment wheel build, venv smoke & upgrade/uninstall QA
+│   └── verify_streamlit_live.py             # Real-browser Playwright verification (desktop + mobile + parity)
 ├── tests/
 │   ├── unit/                                # Unit & Hypothesis property tests (FHE, EZKL, ingestion, web)
 │   └── integration/                         # End-to-end Flask security, CSRF, job queue & Split-Client FHE tests
@@ -308,6 +344,32 @@ ZKML_SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))'
 > - **Readiness, Ownership & `/health`**: Prepare artifacts inside the container's named volume (`zkml_artifacts:/app/runtime_artifacts`) before routing traffic so `GET /health` returns `200 {"status": "ready"}` instead of `503`. Because `TenSEALFHEBackend.prepare()` writes `runtime_artifacts/fhe/client_keyring_context.ts` with mode `0600` (`io_safe.py`) and `is_prepared()` reads it for SHA-256 verification, if you instead bind-mount host-prepared artifacts (`-v "$(pwd)/runtime_artifacts:/app/runtime_artifacts"`), assign ownership to UID `10001` (`chown -R 10001:10001 runtime_artifacts`) while preserving mode `0600` on `runtime_artifacts/fhe/client_keyring_context.ts`.
 > - **Cookies & TLS**: `Dockerfile` and `compose.yaml` set `ZKML_ENV=production`, which enforces `SESSION_COOKIE_SECURE=True` (cannot be disabled via `ZKML_SESSION_COOKIE_SECURE=false` while `ZKML_ENV=production`). Terminate HTTPS/TLS in front of the container, or pass `-e ZKML_ENV=development` for local non-TLS HTTP testing.
 
+### Option D: Streamlit Live Capability Showcase
+
+`deploy/streamlit/app.py` and `deploy/streamlit/runtime.py` provide a session-isolated live capability showcase backed by the single-source-of-truth `AnalysisService` (`analyze_texts` for visitor-entered text and `analyze_question` for live Bluesky topic queries).
+
+- **Isolated Dependency Precedence**: [`deploy/streamlit/requirements.txt`](deploy/streamlit/requirements.txt) sits beside `deploy/streamlit/app.py` so Streamlit Community Cloud installs only the showcase runtime without requiring `-e .` or touching Flask/Gunicorn dependencies; [`.streamlit/config.toml`](.streamlit/config.toml) configures headless serving and disables usage telemetry (`gatherUsageStats = false`).
+- **Capability Gating & Bounds**: `plaintext` is always enabled (`max 15` Bluesky posts or `10` text items); `fhe` and `zkp` are gated behind `ZKML_STREAMLIT_ENABLE_FHE` / `ZKML_STREAMLIT_ENABLE_ZKP` (default `false`, bounded by `ZKML_STREAMLIT_MAX_FHE_SAMPLES=3` and `ZKML_STREAMLIT_MAX_ZKP_SAMPLES=1`) and protected by a fast-fail `BoundedSemaphore(1)` concurrency guard. When enabled, `fhe` uses ephemeral per-request `FHEClientKeyring` + `evaluate_split_client_fhe` and immediately releases the keyring on return.
+- **GitHub Pages `LIVE_APP_URL` Decoupling**: [`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml) passes `--app-url "${{ vars.LIVE_APP_URL }}"` to [`scripts/build_pages.py`](scripts/build_pages.py). When `LIVE_APP_URL` is configured, GitHub Pages renders `Launch Live Demo`; when unset, it renders `Browse Source on GitHub` and `Streamlit Entrypoint` so no live-demo CTA ever points to the repository or an unverified host.
+
+```bash
+# Run the Streamlit capability showcase locally (plaintext default)
+uv sync --extra fhe --extra zkp --group dev
+uv run streamlit run deploy/streamlit/app.py
+
+# Optional: enable FHE or ZKP locally for showcase testing
+ZKML_STREAMLIT_ENABLE_FHE=true uv run streamlit run deploy/streamlit/app.py
+
+# Run signed-out desktop + mobile Playwright verification and Flask /health + / header checks
+uv run --with playwright python scripts/verify_streamlit_live.py --start-local --check-flask --headed=false
+```
+
+#### Rollback Instructions
+
+1. **Revert to plaintext-only on Streamlit Cloud (no code redeploy required):** Set `ZKML_STREAMLIT_ENABLE_FHE = "false"` and `ZKML_STREAMLIT_ENABLE_ZKP = "false"` in Streamlit Cloud Secrets to disable heavy cryptographic modes while keeping `"Analyse text"` and `"Search Bluesky"` available.
+2. **Unlink GitHub Pages live demo CTA:** Clear or delete the `LIVE_APP_URL` repository variable in GitHub repository settings and re-run `Deploy GitHub Pages` (`deploy-pages.yml`) so Pages reverts to repository/entrypoint links.
+3. **Full showcase rollback:** Revert the showcase commit (`git revert <commit>`) or re-point `LIVE_APP_URL` to a previously verified deployment.
+
 ## CLI and HTTP API
 
 ### `zkml-emotion` CLI
@@ -386,7 +448,7 @@ cp .env.example .env
 | `ZKML_FLASK_PORT` | `int` | `5000` | `1..65535`. |
 | `ZKML_FLASK_DEBUG` | `bool` | `false` | Forbidden (`ConfigurationError`) when `ZKML_ENV=production`. |
 | `ZKML_SESSION_COOKIE_SECURE` | `bool` | `false` | Auto-enabled when `ZKML_ENV=production`. |
-| `ZKML_TRUST_PROXY_HEADERS` | `bool` | `false` | Enables single-hop `ProxyFix` behind TLS reverse proxies (e.g., Leapcell/Nginx). |
+| `ZKML_TRUST_PROXY_HEADERS` | `bool` | `false` | Enables single-hop `ProxyFix` behind TLS reverse proxies (e.g., Nginx/Caddy). |
 | `ZKML_ALLOW_EMBED_ORIGIN` | `str \| None` | `None` | Optional HTTPS `frame-ancestors` origin (`SameSite=None`, requires secure cookies). |
 | `ZKML_SYNC_UI` | `bool` | `false` | Routes UI `/api/v1/analyze` via `?wait=true` for serverless hosts without background threads. |
 | `ZKML_RATE_LIMIT_ENABLED` | `bool` | `true` | Toggles `Flask-Limiter` enforcement. |
@@ -415,9 +477,9 @@ Verified across all 15 active GitHub checks (`quality-and-tests`, `Codecov LCOV 
 
 | Gate / Tool | Scope | Verified Result |
 | :--- | :--- | :--- |
-| `pytest` + `pytest-cov` | `tests/unit/` + `tests/integration/` (`branch = true`, `80%` floor) | **`91 passed`**, **`91.51%`** total line+branch coverage (`1963` stmts / `135` missed, `394` branches / `57` missed) |
-| Codecov (`branch/main`) | LCOV aggregation (`codecov.yml`, `80%` patch target) | Live Codecov badge (LCOV aggregation alongside `91.51%` raw `pytest-cov` line+branch baseline) |
-| `ruff` / `mypy` / `bandit` / `pip-audit` | `src/`, `tests/`, `scripts/`, `run_web_app.py` | `0` lint, type (`31` source files), SAST, or known dependency vulnerabilities |
+| `pytest` + `pytest-cov` | `tests/unit/` + `tests/integration/` (`branch = true`, `80%` floor) | **`141 passed`**, **`93.48%`** total line+branch coverage (`2101` stmts / `110` missed, `444` branches / `48` partial) |
+| Codecov (`branch/main`) | LCOV aggregation (`codecov.yml`, `80%` patch target) | Live Codecov badge (LCOV aggregation alongside `93.48%` raw `pytest-cov` line+branch baseline) |
+| `ruff` / `mypy` / `bandit` / `pip-audit` | `src/`, `tests/`, `scripts/`, `deploy/`, `run_web_app.py` | `0` lint, type, or SAST issues; `0` vulnerabilities in `requirements.txt` (temporary `pillow==13.0.0` / `CVE-2026-137940` exception for `streamlit` documented in `SECURITY.md`) |
 | `scripts/check-upstream-drift.sh` | `.python-version` (`3.14`), `Dockerfile`, `pyproject.toml`, `uv.lock` / `requirements.txt`, Actions SHA pins | Passing (`--offline` & `--online`) |
 | Packaging & Container QA | `scripts/verify_packaging.py`, `scripts/generate_sbom.py`, `package-and-sbom`, `container-smoke` | Clean-env wheel/CLI/health smoke, CycloneDX 1.5 + SPDX 2.3 SBOMs & `SHA256SUMS` passing |
 | Static, Docs & Security CI | `CodeQL` (`python`, `javascript-typescript`, `actions`), `SonarCloud`, `Codacy`, `CodeFactor`, `Dependency Security Review`, `Gitar`, `documentation-coverage` | All passing (`Quality Gate: OK`) |
@@ -426,10 +488,10 @@ Run the full local verification suite before pushing changes:
 
 ```bash
 uv sync --extra fhe --extra zkp --group dev
-uv run ruff check src tests scripts run_web_app.py
-uv run mypy src
-uv run bandit -q -r src
-uv run pip-audit
+uv run ruff check src tests scripts deploy run_web_app.py
+uv run mypy src deploy/streamlit
+uv run bandit -q -r src deploy/streamlit
+uv run pip-audit -r requirements.txt
 uv run pytest -q --cov=src/zkml_emotion --cov-report=term-missing --cov-fail-under=80
 ./scripts/check-upstream-drift.sh --offline
 uv run python scripts/verify_packaging.py
@@ -437,7 +499,7 @@ node --check src/zkml_emotion/web/static/js/app.js
 ```
 
 > [!NOTE]
-> `test_ezkl_backend_end_to_end_prove_verify_and_tamper_rejection` downloads `kzg.srs` and proves inside the `60s` per-job timeout; offline or slow networks may hit that timeout locally while GitHub CI (`ubuntu-latest`) runs the full 91-test suite.
+> `test_ezkl_backend_end_to_end_prove_verify_and_tamper_rejection` downloads `kzg.srs` and proves inside the `60s` per-job timeout; offline or slow networks may hit that timeout locally while GitHub CI (`ubuntu-latest`) runs the full 141-test suite.
 
 ## Packaging & Distribution
 
@@ -445,7 +507,8 @@ node --check src/zkml_emotion/web/static/js/app.js
 
 - **Single-command lifecycle**: [`scripts/install.sh`](scripts/install.sh) (`--mode runtime|dev|wheel`, `--init-env`, `--update`, `--uninstall`, `--dry-run`)
 - **Production container & compose**: [`Dockerfile`](Dockerfile) (optional `PREBAKE_PUBLIC_ARTIFACTS=1` pre-seeding for serverless `/tmp` hosts) + [`compose.yaml`](compose.yaml) (read-only rootfs, non-root `10001`, named `zkml_artifacts` volume)
-- **Live deployments & GitHub Environments**: [`deploy-leapcell.yml`](.github/workflows/deploy-leapcell.yml) + [`scripts/verify_live_deployment.py`](scripts/verify_live_deployment.py) (`leapcell-hobby`) and [`deploy-pages.yml`](.github/workflows/deploy-pages.yml) + [`scripts/build_pages.py`](scripts/build_pages.py) (`github-pages`, with paused manual [`scripts/hf_space.py`](scripts/hf_space.py))
+- **Streamlit live showcase**: [`deploy/streamlit/app.py`](deploy/streamlit/app.py), [`deploy/streamlit/runtime.py`](deploy/streamlit/runtime.py), [`deploy/streamlit/requirements.txt`](deploy/streamlit/requirements.txt), and [`.streamlit/config.toml`](.streamlit/config.toml)
+- **GitHub Pages & deployment verification**: [`deploy-pages.yml`](.github/workflows/deploy-pages.yml) + [`scripts/build_pages.py`](scripts/build_pages.py) (`github-pages`, decoupled via `LIVE_APP_URL`), [`scripts/verify_streamlit_live.py`](scripts/verify_streamlit_live.py), and [`scripts/verify_live_deployment.py`](scripts/verify_live_deployment.py) (with paused manual [`scripts/hf_space.py`](scripts/hf_space.py))
 - **Development environment**: [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json), [`.devcontainer/Dockerfile.dev`](.devcontainer/Dockerfile.dev), and [`compose.dev.yml`](compose.dev.yml)
 - **SBOM, checksums & clean-env QA**: [`scripts/generate_sbom.py`](scripts/generate_sbom.py) (CycloneDX 1.5, SPDX 2.3, `SHA256SUMS`) and [`scripts/verify_packaging.py`](scripts/verify_packaging.py)
 - **Sanitized AI agent templates**: [`.agents/templates/README.md`](.agents/templates/README.md) (zero secrets, tokens, or private history)
