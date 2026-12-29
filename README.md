@@ -22,7 +22,7 @@
 
 `zkml-emotion` (`v1.0.0`) fetches and semantically reranks public Bluesky posts for a user question (or analyses visitor-entered text directly), encodes text into fixed-width vectors, and executes 7-class Ekman emotion classification (`anger`, `disgust`, `fear`, `joy`, `neutral`, `sadness`, `surprise`) across four explicit privacy modes: **TenSEAL CKKS FHE** (`fhe`), **EZKL Halo2/KZG ZKP** (`zkp`), **Plaintext baseline** (`plaintext`), and **Mock ZK** (`mock_zk`).
 
-- **Showcase & Entry Points:** [GitHub Pages Entry Point](https://aka-0x4c3dd.github.io/encode-zkML-bootcamp-project/) · [Streamlit Showcase Entrypoint](deploy/streamlit/app.py) · [GitHub Environments & Deployments](https://github.com/aka-0x4C3DD/encode-zkML-bootcamp-project/deployments) (`github-pages`)
+- **Showcase & Entry Points:** [Live Streamlit Showcase](https://zkml-emotion.streamlit.app/) · [GitHub Pages Entry Point](https://aka-0x4c3dd.github.io/encode-zkML-bootcamp-project/) · [Streamlit Showcase Entrypoint](deploy/streamlit/app.py) · [GitHub Environments & Deployments](https://github.com/aka-0x4C3DD/encode-zkML-bootcamp-project/deployments) (`github-pages`)
 
 > [!IMPORTANT]
 > **Honest Cryptographic & Privacy Boundaries**
@@ -232,7 +232,7 @@ sequenceDiagram
 ├── .devcontainer/                           # Dev container definition (Dockerfile.dev, devcontainer.json)
 ├── .streamlit/config.toml                   # Repo-root Streamlit Cloud headless & privacy configuration
 ├── deploy/
-│   └── streamlit/                           # Streamlit Community Cloud showcase (app.py, runtime.py, requirements.txt)
+│   └── streamlit/                           # Streamlit Community Cloud showcase (app.py, runtime.py, validation.py, requirements.txt)
 ├── docs/
 │   ├── PACKAGING.md                         # 4-layer packaging, SBOM/checksum QA & external requirements
 │   └── pages/                               # Static GitHub Pages source (index.html, styles.css)
@@ -246,6 +246,7 @@ sequenceDiagram
 │   ├── distill_potion_head.py               # Teacher-student distillation script for potion_emotion_head_v1
 │   ├── generate_sbom.py                     # Deterministic CycloneDX 1.5, SPDX 2.3 & SHA256SUMS generator
 │   ├── install.sh                           # Single-command lifecycle installer (--mode, --update, --uninstall)
+│   ├── streamlit_live_helpers.py            # URL validation, browser discovery, wake/parity helpers
 │   ├── verify_live_deployment.py            # Generic HTTPS /health + / header verifier
 │   ├── verify_packaging.py                  # Clean-environment wheel build, venv smoke & upgrade/uninstall QA
 │   └── verify_streamlit_live.py             # Real-browser Playwright verification (desktop + mobile + parity)
@@ -346,10 +347,10 @@ ZKML_SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))'
 
 ### Option D: Streamlit Live Capability Showcase
 
-`deploy/streamlit/app.py` and `deploy/streamlit/runtime.py` provide a session-isolated live capability showcase backed by the single-source-of-truth `AnalysisService` (`analyze_texts` for visitor-entered text and `analyze_question` for live Bluesky topic queries).
+The verified public deployment at [`https://zkml-emotion.streamlit.app/`](https://zkml-emotion.streamlit.app/) runs [`deploy/streamlit/app.py`](deploy/streamlit/app.py), [`deploy/streamlit/runtime.py`](deploy/streamlit/runtime.py), and [`deploy/streamlit/validation.py`](deploy/streamlit/validation.py) as a session-isolated live capability showcase backed by the single-source-of-truth `AnalysisService` (`analyze_texts` for visitor-entered text and `analyze_question` for live Bluesky topic queries). On the target Streamlit Community Cloud host, signed-out desktop and mobile Playwright checks (`scripts/verify_streamlit_live.py` + `scripts/streamlit_live_helpers.py`) verified exact 7-score Python parity, Bluesky `public_feed_fallback` and 0-match recovery, and `1`-sample execution for TenSEAL CKKS FHE (`873.57 MiB` peak RSS) and EZKL Halo2/KZG ZKP (`985.34 MiB` peak RSS).
 
 - **Isolated Dependency Precedence**: [`deploy/streamlit/requirements.txt`](deploy/streamlit/requirements.txt) sits beside `deploy/streamlit/app.py` so Streamlit Community Cloud installs only the showcase runtime without requiring `-e .` or touching Flask/Gunicorn dependencies; [`.streamlit/config.toml`](.streamlit/config.toml) configures headless serving and disables usage telemetry (`gatherUsageStats = false`).
-- **Capability Gating & Bounds**: `plaintext` is always enabled (`max 15` Bluesky posts or `10` text items); `fhe` and `zkp` are gated behind `ZKML_STREAMLIT_ENABLE_FHE` / `ZKML_STREAMLIT_ENABLE_ZKP` (default `false`, bounded by `ZKML_STREAMLIT_MAX_FHE_SAMPLES=3` and `ZKML_STREAMLIT_MAX_ZKP_SAMPLES=1`) and protected by a fast-fail `BoundedSemaphore(1)` concurrency guard. When enabled, `fhe` uses ephemeral per-request `FHEClientKeyring` + `evaluate_split_client_fhe` and immediately releases the keyring on return.
+- **Capability Gating & Bounds**: `plaintext` is always enabled (`max 15` Bluesky posts or `10` text items); `fhe` and `zkp` are gated behind `ZKML_STREAMLIT_ENABLE_FHE` / `ZKML_STREAMLIT_ENABLE_ZKP` (bounded by `ZKML_STREAMLIT_MAX_FHE_SAMPLES=3` and `ZKML_STREAMLIT_MAX_ZKP_SAMPLES=1`, defaulting to `false` in code until enabled per deployment) and protected by a fast-fail `BoundedSemaphore(1)` concurrency guard. When enabled, `fhe` uses ephemeral per-request `FHEClientKeyring` + `evaluate_split_client_fhe` and immediately releases the keyring on return.
 - **GitHub Pages `LIVE_APP_URL` Decoupling**: [`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml) passes `--app-url "${{ vars.LIVE_APP_URL }}"` to [`scripts/build_pages.py`](scripts/build_pages.py). When `LIVE_APP_URL` is configured, GitHub Pages renders `Launch Live Demo`; when unset, it renders `Browse Source on GitHub` and `Streamlit Entrypoint` so no live-demo CTA ever points to the repository or an unverified host.
 
 ```bash
@@ -360,7 +361,7 @@ uv run streamlit run deploy/streamlit/app.py
 # Optional: enable FHE or ZKP locally for showcase testing
 ZKML_STREAMLIT_ENABLE_FHE=true uv run streamlit run deploy/streamlit/app.py
 
-# Run signed-out desktop + mobile Playwright verification and Flask /health + / header checks
+# Run signed-out desktop + mobile Playwright verification (via verify_streamlit_live.py & streamlit_live_helpers.py)
 uv run --with playwright python scripts/verify_streamlit_live.py --start-local --check-flask --headed=false
 ```
 
@@ -507,8 +508,8 @@ node --check src/zkml_emotion/web/static/js/app.js
 
 - **Single-command lifecycle**: [`scripts/install.sh`](scripts/install.sh) (`--mode runtime|dev|wheel`, `--init-env`, `--update`, `--uninstall`, `--dry-run`)
 - **Production container & compose**: [`Dockerfile`](Dockerfile) (optional `PREBAKE_PUBLIC_ARTIFACTS=1` pre-seeding for serverless `/tmp` hosts) + [`compose.yaml`](compose.yaml) (read-only rootfs, non-root `10001`, named `zkml_artifacts` volume)
-- **Streamlit live showcase**: [`deploy/streamlit/app.py`](deploy/streamlit/app.py), [`deploy/streamlit/runtime.py`](deploy/streamlit/runtime.py), [`deploy/streamlit/requirements.txt`](deploy/streamlit/requirements.txt), and [`.streamlit/config.toml`](.streamlit/config.toml)
-- **GitHub Pages & deployment verification**: [`deploy-pages.yml`](.github/workflows/deploy-pages.yml) + [`scripts/build_pages.py`](scripts/build_pages.py) (`github-pages`, decoupled via `LIVE_APP_URL`), [`scripts/verify_streamlit_live.py`](scripts/verify_streamlit_live.py), and [`scripts/verify_live_deployment.py`](scripts/verify_live_deployment.py) (with paused manual [`scripts/hf_space.py`](scripts/hf_space.py))
+- **Streamlit live showcase**: [`deploy/streamlit/app.py`](deploy/streamlit/app.py), [`deploy/streamlit/runtime.py`](deploy/streamlit/runtime.py), [`deploy/streamlit/validation.py`](deploy/streamlit/validation.py), [`deploy/streamlit/requirements.txt`](deploy/streamlit/requirements.txt), and [`.streamlit/config.toml`](.streamlit/config.toml)
+- **GitHub Pages & deployment verification**: [`deploy-pages.yml`](.github/workflows/deploy-pages.yml) + [`scripts/build_pages.py`](scripts/build_pages.py) (`github-pages`, decoupled via `LIVE_APP_URL`), [`scripts/verify_streamlit_live.py`](scripts/verify_streamlit_live.py) + [`scripts/streamlit_live_helpers.py`](scripts/streamlit_live_helpers.py), and [`scripts/verify_live_deployment.py`](scripts/verify_live_deployment.py) (with paused manual [`scripts/hf_space.py`](scripts/hf_space.py))
 - **Development environment**: [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json), [`.devcontainer/Dockerfile.dev`](.devcontainer/Dockerfile.dev), and [`compose.dev.yml`](compose.dev.yml)
 - **SBOM, checksums & clean-env QA**: [`scripts/generate_sbom.py`](scripts/generate_sbom.py) (CycloneDX 1.5, SPDX 2.3, `SHA256SUMS`) and [`scripts/verify_packaging.py`](scripts/verify_packaging.py)
 - **Sanitized AI agent templates**: [`.agents/templates/README.md`](.agents/templates/README.md) (zero secrets, tokens, or private history)
