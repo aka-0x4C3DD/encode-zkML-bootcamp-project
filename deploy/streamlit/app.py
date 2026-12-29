@@ -219,7 +219,7 @@ def _render_bluesky_limit_control(
             min_value=1,
             max_value=max_limit,
             value=min(default_limit, max_limit),
-            key="bluesky_limit_slider",
+            key=f"bluesky_limit_slider_{selected_mode}",
         )
     )
 
@@ -307,19 +307,19 @@ def _render_item_breakdowns(result: dict[str, Any]) -> None:
             st.text(snippet)
 
 
-def _render_results(result: dict[str, Any], telemetry: dict[str, Any] | None) -> None:
-    """Render verified metrics, source disclosure, chart, table, and telemetry."""
+def _render_result_header(result: dict[str, Any]) -> int:
+    """Render top-level metrics, source disclosure, and fallback notices."""
     data_source = str(result.get("data_source", "bluesky_search"))
     source_title, source_desc = runtime.describe_data_source(data_source)
-    privacy = result.get("privacy", {})
-    mode_title, mode_desc = runtime.describe_processing_mode(privacy)
+    mode_title, mode_desc = runtime.describe_processing_mode(result.get("privacy", {}))
+    post_count = int(result.get("post_count", 0))
 
     col_emotion, col_count = st.columns(2)
     with col_emotion:
         st.metric("Overall Emotion", str(result.get("overall_emotion", "neutral")).capitalize())
     with col_count:
         count_label = "Samples Analysed" if data_source == "user_text" else "Posts Analysed"
-        st.metric(count_label, int(result.get("post_count", 0)))
+        st.metric(count_label, post_count)
 
     st.markdown(f"**Data Source:** `{source_title}` — {source_desc}")
     st.markdown(f"**Actual Processing Mode:** `{mode_title}` — {mode_desc}")
@@ -329,8 +329,29 @@ def _render_results(result: dict[str, Any], telemetry: dict[str, Any] | None) ->
             "Fallback notice: results came from Bluesky's public `whats-hot` feed "
             "(filtered to your topic), not direct `searchPosts`."
         )
+    return post_count
 
-    if int(result.get("post_count", 0)) == 0:
+
+def _render_score_table(rows: list[dict[str, Any]]) -> None:
+    """Render an accessible native HTML emotion probability table."""
+    import pandas as pd
+
+    table_df = pd.DataFrame(
+        [
+            {
+                "Emotion": row["Emotion"],
+                "Score (%)": f"{row['Percentage']:.1f}%",
+                "Dominant Count": row["Dominant Count"],
+            }
+            for row in rows
+        ]
+    ).set_index("Emotion")
+    st.table(table_df)
+
+
+def _render_results(result: dict[str, Any], telemetry: dict[str, Any] | None) -> None:
+    """Render verified metrics, source disclosure, chart, table, and telemetry."""
+    if _render_result_header(result) == 0:
         st.warning(
             "No matching Bluesky posts were found for that query. Try another topic or "
             "switch to the 'Analyse text' tab."
@@ -345,19 +366,7 @@ def _render_results(result: dict[str, Any], telemetry: dict[str, Any] | None) ->
     with chart_col:
         _render_emotion_chart(rows)
     with table_col:
-        import pandas as pd
-
-        table_df = pd.DataFrame(
-            [
-                {
-                    "Emotion": row["Emotion"],
-                    "Score (%)": f"{row['Percentage']:.1f}%",
-                    "Dominant Count": row["Dominant Count"],
-                }
-                for row in rows
-            ]
-        ).set_index("Emotion")
-        st.table(table_df)
+        _render_score_table(rows)
 
     _render_item_breakdowns(result)
 

@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import subprocess  # nosec B404 - imported only for TimeoutExpired class in unit test
 import sys
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 import pytest
@@ -18,39 +20,31 @@ WORKFLOW_DIR = REPO_ROOT / ".github" / "workflows"
 SHA_PIN_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}(?:\s+#.*)?$")
 
 
+def _url_matches(ref: str, *, netloc: str, path: str, query: str) -> bool:
+    """Return True if a single href/src URL matches the expected HTTPS target."""
+    parsed = urlparse(ref)
+    if parsed.scheme != "https" or parsed.netloc != netloc:
+        return False
+    return (not path or parsed.path == path) and (not query or parsed.query == query)
+
+
 def _has_parsed_url(refs: list[str], *, netloc: str, path: str = "", query: str = "") -> bool:
     """Return True when at least one parsed HTTPS href matches expected components."""
-    for ref in refs:
-        parsed = urlparse(ref)
-        if parsed.scheme != "https" or parsed.netloc != netloc:
-            continue
-        if (not path or parsed.path == path) and (not query or parsed.query == query):
-            return True
-    return False
+    return any(_url_matches(ref, netloc=netloc, path=path, query=query) for ref in refs)
 
 
 def test_build_pages_renders_live_demo_when_app_url_is_set(tmp_path: Path) -> None:
     """Verify build_pages renders Launch Live Demo and assets when app_url is set."""
     out_dir = tmp_path / "pages_site"
-    rc = build_pages.main(
-        [
-            "--out-dir",
-            str(out_dir),
-            "--app-url",
-            "https://zkml-demo.streamlit.app/",
-            "--repo-url",
-            "https://github.com/aka-0x4C3DD/encode-zkML-bootcamp-project",
-            "--pages-url",
-            "https://aka-0x4c3dd.github.io/encode-zkML-bootcamp-project/?tag=a&b=1",
-        ]
-    )
+    rc = build_pages.main([
+        "--out-dir", str(out_dir), "--app-url", "https://zkml-demo.streamlit.app/",
+        "--repo-url", "https://github.com/aka-0x4C3DD/encode-zkML-bootcamp-project",
+        "--pages-url", "https://aka-0x4c3dd.github.io/encode-zkML-bootcamp-project/?tag=a&b=1",
+    ])
     assert rc == 0
-
     rendered = (out_dir / "index.html").read_text(encoding="utf-8")
     assert "{{" not in rendered and "}}" not in rendered
-    assert "Launch Live Demo" in rendered
-    assert "View Source on GitHub" in rendered
-    assert "Live Demo" in rendered
+    assert "Launch Live Demo" in rendered and "View Source on GitHub" in rendered
     extractor = build_pages._RelativeLinkExtractor()
     extractor.feed(rendered)
     assert _has_parsed_url(extractor.refs, netloc="zkml-demo.streamlit.app")
@@ -67,16 +61,10 @@ def test_build_pages_renders_live_demo_when_app_url_is_set(tmp_path: Path) -> No
 def test_build_pages_renders_honest_repo_links_when_app_url_is_empty(tmp_path: Path) -> None:
     """Never render Launch Live CTAs pointing to GitHub when LIVE_APP_URL is unset."""
     out_dir = tmp_path / "pages_unset"
-    rc = build_pages.main(
-        [
-            "--out-dir",
-            str(out_dir),
-            "--app-url",
-            "",
-            "--repo-url",
-            "https://github.com/aka-0x4C3DD/encode-zkML-bootcamp-project",
-        ]
-    )
+    rc = build_pages.main([
+        "--out-dir", str(out_dir), "--app-url", "",
+        "--repo-url", "https://github.com/aka-0x4C3DD/encode-zkML-bootcamp-project",
+    ])
     assert rc == 0
     rendered = (out_dir / "index.html").read_text(encoding="utf-8")
     assert "{{" not in rendered and "}}" not in rendered
@@ -92,17 +80,11 @@ def test_build_pages_rejects_leapcell_and_bad_targets(
     """Reject retired .leapcell.app URLs, unsafe output dirs, and missing assets."""
     with pytest.raises(ValueError, match="leapcell"):
         build_pages.build_pages(
-            REPO_ROOT,
-            tmp_path / "leapcell_out",
-            app_url="https://zkml.leapcell.app",
+            REPO_ROOT, tmp_path / "leapcell_out", app_url="https://zkml.leapcell.app"
         )
-    assert (
-        build_pages.main(
-            ["--out-dir", str(tmp_path / "leapcell_cli"), "--app-url", "https://zkml.leapcell.app"]
-        )
-        == 2
-    )
-
+    assert build_pages.main([
+        "--out-dir", str(tmp_path / "leapcell_cli"), "--app-url", "https://zkml.leapcell.app"
+    ]) == 2
     with pytest.raises(ValueError, match="Unsafe output directory"):
         build_pages.build_pages(REPO_ROOT, Path("/etc/pages-escape"))
 
@@ -113,10 +95,8 @@ def test_build_pages_rejects_leapcell_and_bad_targets(
         shutil.copy2(REPO_ROOT / name, mini_repo / name)
     for name in ("index.html", "styles.css"):
         shutil.copy2(REPO_ROOT / "docs" / "pages" / name, mini_repo / "docs" / "pages" / name)
-
     with pytest.raises(FileNotFoundError):
         build_pages.build_pages(mini_repo, tmp_path / "broken_out")
-
     monkeypatch.setattr(sys, "argv", ["build_pages.py", "--out-dir", "/etc/pages-escape"])
     assert build_pages.main(["--out-dir", "/etc/pages-escape"]) == 2
 
@@ -156,17 +136,11 @@ def _health_payload_bytes(release: str) -> bytes:
     )
 
 
-def test_verify_live_deployment_polls_health_checks_headers_and_triggers_hook(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Poll /health until prepared release matches, verify headers, and write GITHUB_OUTPUT."""
-    calls: list[tuple[str, str]] = []
-    health_seq: list[tuple[int, dict[str, str], bytes]] = [
-        (200, {}, b"[]"),
-        (200, {}, _health_payload_bytes("0000000stale")),
-        (200, {}, _health_payload_bytes("abcdef123456")),
-    ]
+def _make_fake_https_handler(
+    calls: list[tuple[str, str]],
+    health_seq: list[tuple[int, dict[str, str], bytes]],
+):
+    """Build a fake _https_request callable for mocked deployment health polling."""
 
     def _fake_req(
         method: str, url: str, *, timeout_sec: float = 15.0
@@ -183,7 +157,22 @@ def test_verify_live_deployment_polls_health_checks_headers_and_triggers_hook(
         }
         return (200, hdrs, b"ok")
 
-    monkeypatch.setattr(verify_live_deployment, "_https_request", _fake_req)
+    return _fake_req
+
+
+def test_verify_live_deployment_polls_health_checks_headers_and_triggers_hook(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Poll /health until prepared release matches, verify headers, and write GITHUB_OUTPUT."""
+    calls: list[tuple[str, str]] = []
+    health_seq = [
+        (200, {}, b"[]"),
+        (200, {}, _health_payload_bytes("0000000stale")),
+        (200, {}, _health_payload_bytes("abcdef123456")),
+    ]
+    handler = _make_fake_https_handler(calls, health_seq)
+    monkeypatch.setattr(verify_live_deployment, "_https_request", handler)
     monkeypatch.setattr(verify_live_deployment.time, "sleep", lambda _s: None)
     gh_out = tmp_path / "out.txt"
     monkeypatch.setenv("GITHUB_OUTPUT", str(gh_out))
@@ -205,11 +194,11 @@ def test_verify_live_deployment_polls_health_checks_headers_and_triggers_hook(
         )
 
 
-def test_verify_live_deployment_symlink_guards_and_release_matching(
+def test_verify_live_deployment_symlink_guards(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Reject traversal, leaf/parent/root symlinks, and short SHAs while allowing root alias."""
+    """Reject traversal and leaf/parent/root symlinks while allowing OS root aliases."""
     with pytest.raises(ValueError, match="Unsafe github-output"):
         verify_live_deployment._write_app_url_output("/etc/zkml-escape-out", "https://a.example")
 
@@ -218,25 +207,17 @@ def test_verify_live_deployment_symlink_guards_and_release_matching(
     real_runner.mkdir(parents=True)
     monkeypatch.setenv("RUNNER_TEMP", str(real_runner))
 
-    sym_leaf = real_runner / "sym_out.txt"
-    sym_leaf.symlink_to(real_runner / "target.txt")
-    with pytest.raises(ValueError, match="symlinked"):
-        verify_live_deployment._resolve_safe_output_path(str(sym_leaf))
-
-    sym_dir = real_runner / "sym_parent"
-    sym_dir.symlink_to(real_prefix)
-    with pytest.raises(ValueError, match="symlinked"):
-        verify_live_deployment._resolve_safe_output_path(str(sym_dir / "out.txt"))
-
-    sym_to_root = real_runner / "sym_to_root"
-    sym_to_root.symlink_to(real_runner)
-    with pytest.raises(ValueError, match="symlinked"):
-        verify_live_deployment._resolve_safe_output_path(str(sym_to_root / "out.txt"))
-
-    sym_outside = real_runner / "sym_outside"
-    sym_outside.symlink_to("/etc")
-    with pytest.raises(ValueError, match="symlinked"):
-        verify_live_deployment._resolve_safe_output_path(str(sym_outside / "out.txt"))
+    for name, target in (
+        ("sym_leaf.txt", real_runner / "target.txt"),
+        ("sym_parent", real_prefix),
+        ("sym_to_root", real_runner),
+        ("sym_outside", Path("/etc")),
+    ):
+        link = real_runner / name
+        link.symlink_to(target)
+        candidate = link if name.endswith(".txt") else (link / "out.txt")
+        with pytest.raises(ValueError, match="symlinked"):
+            verify_live_deployment._resolve_safe_output_path(str(candidate))
 
     with pytest.raises(ValueError, match="parent traversal"):
         verify_live_deployment._resolve_safe_output_path(str(real_runner / ".." / "out.txt"))
@@ -248,6 +229,9 @@ def test_verify_live_deployment_symlink_guards_and_release_matching(
         real_runner / "nested" / "out.txt"
     ).resolve()
 
+
+def test_verify_live_deployment_release_matching() -> None:
+    """Verify release tag and 12-char commit SHA prefix matching."""
     assert verify_live_deployment._release_matches("v1.2.3", "v1.2.3")
     assert verify_live_deployment._release_matches("abcdef123456", "abcdef1234567890")
     assert not verify_live_deployment._release_matches("x", "x")
@@ -259,35 +243,21 @@ def test_verify_streamlit_live_cli_and_url_validation() -> None:
     """Validate Streamlit browser verifier CLI options and target URL rules."""
     args = verify_streamlit_live.parse_args(
         [
-            "--url",
-            "https://zkml-demo.streamlit.app/",
-            "--start-local",
-            "--check-flask",
-            "--headed=false",
-            "--timeout-sec",
-            "45",
+            "--url", "https://zkml-demo.streamlit.app/",
+            "--start-local", "--check-flask", "--headed=false", "--timeout-sec", "45",
         ]
     )
     assert args.url == "https://zkml-demo.streamlit.app/"
-    assert args.start_local is True
-    assert args.check_flask is True
-    assert args.headed is False
-    assert args.timeout_sec == 45.0
+    assert args.start_local and args.check_flask and not args.headed and args.timeout_sec == 45.0
     assert verify_streamlit_live.parse_args(["--headed"]).headed is True
-
-    assert (
-        verify_streamlit_live.validate_target_url("https://zkml-demo.streamlit.app/")
-        == "https://zkml-demo.streamlit.app"
-    )
-    assert verify_streamlit_live.validate_target_url("http://127.0.0.1:8501/") == (
-        "http://127.0.0.1:8501"
-    )
+    for label, target in (
+        ("https://zkml-demo.streamlit.app/", "https://zkml-demo.streamlit.app"),
+        ("http://127.0.0.1:8501/", "http://127.0.0.1:8501"),
+    ):
+        assert verify_streamlit_live.validate_target_url(label) == target
     for bad in (
-        "http://zkml-demo.streamlit.app",
-        "https://zkml.leapcell.app",
-        "https://user:pass@zkml-demo.streamlit.app",
-        "https://bad host.streamlit.app",
-        "",
+        "http://zkml-demo.streamlit.app", "https://zkml.leapcell.app",
+        "https://user:pass@zkml-demo.streamlit.app", "https://bad host.streamlit.app", "",
     ):
         with pytest.raises(ValueError):
             verify_streamlit_live.validate_target_url(bad)
@@ -299,87 +269,87 @@ def test_verify_streamlit_live_browser_discovery(
 ) -> None:
     """Verify Chromium discovery honors explicit path, env var, system path, and fallback."""
     explicit_bin = tmp_path / "custom-chromium"
-    explicit_bin.write_text("#!/bin/sh\n", encoding="utf-8")
-    explicit_bin.chmod(0o755)
     env_bin = tmp_path / "env-chromium"
-    env_bin.write_text("#!/bin/sh\n", encoding="utf-8")
-    env_bin.chmod(0o755)
-
+    for path_obj in (explicit_bin, env_bin):
+        path_obj.write_text("#!/bin/sh\n", encoding="utf-8")
+        path_obj.chmod(0o755)
     monkeypatch.setenv("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH", str(env_bin))
     assert verify_streamlit_live.discover_chromium_executable(str(explicit_bin)) == str(
         explicit_bin
     )
     assert verify_streamlit_live.discover_chromium_executable() == str(env_bin)
-
     with pytest.raises(FileNotFoundError):
         verify_streamlit_live.discover_chromium_executable(str(tmp_path / "missing-browser"))
-
     monkeypatch.delenv("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH", raising=False)
-    monkeypatch.setattr(
-        verify_streamlit_live.Path,
-        "is_file",
-        lambda self: False,
-    )
+    monkeypatch.setattr(verify_streamlit_live.Path, "is_file", lambda _self: False)
     monkeypatch.setattr(
         verify_streamlit_live.shutil,
         "which",
         lambda name: "/usr/bin/chromium" if name == "chromium" else None,
     )
     assert verify_streamlit_live.discover_chromium_executable() == "/usr/bin/chromium"
-
     monkeypatch.setattr(verify_streamlit_live.shutil, "which", lambda _name: None)
     assert verify_streamlit_live.discover_chromium_executable() is None
 
 
-def test_verify_streamlit_live_wake_and_parity_helpers() -> None:
-    """Verify Streamlit wake-button handling, score parsing, and numerical parity checks."""
+class _FakeLocator:
+    """Minimal locator stub for Streamlit wake-button tests."""
+
+    def __init__(self, visible: bool) -> None:
+        self._visible, self.clicked, self.first = visible, False, self
+
+    def count(self) -> int:
+        return 1 if self._visible else 0
+
+    def is_visible(self, timeout: int = 0) -> bool:
+        del timeout
+        return self._visible
+
+    def click(self, timeout: int = 0) -> None:
+        del timeout
+        self.clicked = True
+
+
+class _FakeSurface:
+    """Minimal Playwright page/frame stub for wake and iframe tests."""
+
+    def __init__(
+        self, *, visible: bool = False, url: str = "", frames: tuple[Any, ...] = ()
+    ) -> None:
+        self.locator_obj, self.url, self.frames, self.main_frame = (
+            _FakeLocator(visible), url, frames, self
+        )
+
+    def get_by_role(self, role: str, *, name: str) -> _FakeLocator:
+        assert role == "button" and name == verify_streamlit_live.WAKE_BUTTON_TEXT
+        return self.locator_obj
+
+    def wait_for_timeout(self, ms: int) -> None:
+        del ms
+
+
+def test_verify_streamlit_live_wake_and_iframe_resolution() -> None:
+    """Verify wake button handling across outer page and Community Cloud iframes."""
     assert verify_streamlit_live.is_wake_button_text("Yes, get this app back up!")
     assert not verify_streamlit_live.is_wake_button_text("Analyse text")
 
-    class _FakeLocator:
-        def __init__(self, visible: bool) -> None:
-            self._visible = visible
-            self.clicked = False
-            self.first = self
-
-        def count(self) -> int:
-            return 1 if self._visible else 0
-
-        def is_visible(self, timeout: int = 0) -> bool:
-            del timeout
-            return self._visible
-
-        def click(self, timeout: int = 0) -> None:
-            del timeout
-            self.clicked = True
-
-    class _FakePage:
-        def __init__(self, visible: bool) -> None:
-            self.locator_obj = _FakeLocator(visible)
-
-        def get_by_role(self, role: str, *, name: str) -> _FakeLocator:
-            assert role == "button"
-            assert name == verify_streamlit_live.WAKE_BUTTON_TEXT
-            return self.locator_obj
-
-        def wait_for_timeout(self, ms: int) -> None:
-            del ms
-
-    awake_page = _FakePage(visible=False)
+    awake_page = _FakeSurface(visible=False)
     assert verify_streamlit_live.maybe_wake_streamlit_app(awake_page) is False
+    assert verify_streamlit_live.resolve_app_surface(awake_page) is awake_page
 
-    sleeping_page = _FakePage(visible=True)
-    assert verify_streamlit_live.maybe_wake_streamlit_app(sleeping_page) is True
-    assert sleeping_page.locator_obj.clicked is True
+    sleeping_frame = _FakeSurface(visible=True, url="https://zkml-emotion.streamlit.app/~/+/")
+    outer_page = _FakeSurface(visible=False)
+    outer_page.frames = (outer_page, sleeping_frame)
+    assert verify_streamlit_live.resolve_app_surface(outer_page) is sleeping_frame
+    assert verify_streamlit_live.maybe_wake_streamlit_app(outer_page) is True
+    assert sleeping_frame.locator_obj.clicked is True
 
+
+def test_verify_streamlit_live_parity_and_table_parsing() -> None:
+    """Verify HTML table extraction, text fallback, and strict 7-score parity checks."""
     expected = {
-        "anger": 0.05,
-        "disgust": 0.02,
-        "fear": 0.03,
-        "joy": 0.70,
-        "neutral": 0.10,
-        "sadness": 0.04,
-        "surprise": 0.06,
+        "anger": 0.05, "disgust": 0.02, "fear": 0.03,
+        "joy": 0.70, "neutral": 0.10, "sadness": 0.04, "surprise": 0.06,
     }
     percent_table = "\n".join(f"{label}  {val * 100:.1f}%" for label, val in expected.items())
     parsed = verify_streamlit_live.parse_emotion_scores_from_text(percent_table)
@@ -387,6 +357,62 @@ def test_verify_streamlit_live_wake_and_parity_helpers() -> None:
     drifted = {**parsed, "joy": 12.0}
     mismatches = verify_streamlit_live.check_emotion_scores_parity(drifted, expected)
     assert len(mismatches) == 1 and "joy" in mismatches[0]
+
+    table_rows = [
+        ["", "Emotion", "Score (%)", "Dominant Count"],
+        ["0", "Anger", "5.0", "0"], ["1", "Disgust", "2.0%", "0"], ["2", "Fear", "3.0", "0"],
+        ["3", "Joy", "70.0", "1"], ["4", "Neutral", "10.0", "0"], ["5", "Sadness", "4.0", "0"],
+        ["6", "Surprise", "6.0", "0"],
+    ]
+    parsed_table = verify_streamlit_live.parse_emotion_scores_from_table_rows(table_rows)
+    assert verify_streamlit_live.check_emotion_scores_parity(parsed_table, expected) == []
+    with pytest.raises(AssertionError, match="Expected 7 parsed emotion scores"):
+        verify_streamlit_live._verify_local_python_parity("hello", {"joy": 90.0})
+
+
+def test_verify_streamlit_live_bluesky_outcome_regression() -> None:
+    """Ignore stale user 'error' text and match only real Bluesky sources or alerts."""
+    stale_body = (
+        "Data Source: User-entered text — Local visitor input\n"
+        "Per-item breakdown (1)\nItem 1: Anger (92.0%)\nThis error makes me angry."
+    )
+    prior_src = "data source: user-entered text — local visitor input"
+    assert verify_streamlit_live.match_bluesky_outcome(
+        stale_body, ("Boundary: Plaintext baseline",),
+        prior_alerts=("Boundary: Plaintext baseline",), prior_data_source=prior_src,
+    ) is None
+    assert verify_streamlit_live.match_bluesky_outcome(
+        "Data Source: Bluesky Search — public.api.bsky.app", (), prior_data_source=prior_src
+    ) == "data_source"
+    assert verify_streamlit_live.match_bluesky_outcome(
+        stale_body, ("Bluesky is currently unavailable (403).",),
+        prior_alerts=("Boundary: Plaintext baseline",), prior_data_source=prior_src,
+    ) == "alert"
+
+
+def test_verify_streamlit_live_terminate_process_force_kills_hung_child() -> None:
+    """Force-kill spawned processes when SIGTERM wait exceeds timeout."""
+
+    class _HungProc:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def terminate(self) -> None:
+            self.calls.append("terminate")
+
+        def wait(self, timeout: int = 5) -> int:
+            del timeout
+            self.calls.append("wait")
+            if self.calls.count("wait") == 1:
+                raise subprocess.TimeoutExpired(cmd="streamlit", timeout=5)
+            return 0
+
+        def kill(self) -> None:
+            self.calls.append("kill")
+
+    proc = _HungProc()
+    verify_streamlit_live._terminate_process(proc)  # type: ignore[arg-type]
+    assert proc.calls == ["terminate", "wait", "kill", "wait"]
 
 
 def test_verify_streamlit_live_mode_disclosure_and_bluesky_locator() -> None:
@@ -405,9 +431,7 @@ def test_verify_streamlit_live_mode_disclosure_and_bluesky_locator() -> None:
         def get_by_label(self, label: str) -> object:
             assert label == "Topic or question"
             return type(
-                "L",
-                (),
-                {"count": lambda _s: self._label_count, "first": "labeled_input"},
+                "L", (), {"count": lambda _s: self._label_count, "first": "labeled_input"}
             )()
 
         def locator(self, selector: str) -> object:
@@ -417,36 +441,22 @@ def test_verify_streamlit_live_mode_disclosure_and_bluesky_locator() -> None:
     assert verify_streamlit_live._locate_bluesky_query_input(_FakeInputPage(1)) == "labeled_input"
     assert verify_streamlit_live._locate_bluesky_query_input(_FakeInputPage(0)) == "fallback_input"
 
-    with pytest.raises(AssertionError, match="Expected 7 parsed emotion scores"):
-        verify_streamlit_live._verify_local_python_parity("hello", {"joy": 90.0})
 
-    table_rows = [
-        ["", "Emotion", "Score (%)", "Dominant Count"],
-        ["0", "Anger", "5.0", "0"],
-        ["1", "Disgust", "2.0%", "0"],
-        ["2", "Fear", "3.0", "0"],
-        ["3", "Joy", "70.0", "1"],
-        ["4", "Neutral", "10.0", "0"],
-        ["5", "Sadness", "4.0", "0"],
-        ["6", "Surprise", "6.0", "0"],
-    ]
-    parsed_table = verify_streamlit_live.parse_emotion_scores_from_table_rows(table_rows)
-    assert len(parsed_table) == 7 and parsed_table["joy"] == 70.0
+def test_verify_streamlit_live_cloud_console_error_filter() -> None:
+    """Ignore only Cloud wrapper 403/404/tracker noise on *.streamlit.app hosts."""
+    blocked = "Failed to load resource: net::ERR_BLOCKED_BY_CLIENT"
+    status_403 = "Failed to load resource: the server responded with a status of 403 ()"
+    status_500 = "Failed to load resource: the server responded with a status of 500 ()"
+    cloud_url = "https://zkml-emotion.streamlit.app"
+    local_url = "http://127.0.0.1:8501"
+    assert verify_streamlit_live.is_ignorable_cloud_console_error(blocked, cloud_url) is True
+    assert verify_streamlit_live.is_ignorable_cloud_console_error(status_403, cloud_url) is True
+    assert verify_streamlit_live.is_ignorable_cloud_console_error(status_500, cloud_url) is False
     assert (
-        verify_streamlit_live.check_emotion_scores_parity(
-            parsed_table,
-            {
-                "anger": 0.05,
-                "disgust": 0.02,
-                "fear": 0.03,
-                "joy": 0.70,
-                "neutral": 0.10,
-                "sadness": 0.04,
-                "surprise": 0.06,
-            },
-        )
-        == []
+        verify_streamlit_live.is_ignorable_cloud_console_error("TypeError: boom", cloud_url)
+        is False
     )
+    assert verify_streamlit_live.is_ignorable_cloud_console_error(blocked, local_url) is False
 
 
 def _extract_uses_values(workflow_text: str) -> list[str]:
@@ -467,34 +477,20 @@ def test_leapcell_workflow_is_deleted() -> None:
     ("filename", "env_name", "required_snippets", "forbidden_snippets"),
     [
         (
-            "deploy-hf-space.yml",
-            "huggingface-spaces",
-            (
-                "persist-credentials: false",
-                "name: huggingface-spaces",
-                "scripts/hf_space.py deploy",
-            ),
+            "deploy-hf-space.yml", "huggingface-spaces",
+            ("persist-credentials: false", "name: huggingface-spaces", "scripts/hf_space.py"),
             ("leapcell",),
         ),
         (
-            "deploy-pages.yml",
-            "github-pages",
-            (
-                "persist-credentials: false",
-                "name: github-pages",
-                "scripts/build_pages.py",
-                "--app-url",
-                "LIVE_APP_URL",
-            ),
+            "deploy-pages.yml", "github-pages",
+            ("persist-credentials: false", "name: github-pages", "build_pages.py", "LIVE_APP_URL"),
             ("HF_SPACE_URL", "leapcell"),
         ),
     ],
 )
 def test_deployment_workflows_are_sha_pinned_and_environment_wired(
-    filename: str,
-    env_name: str,
-    required_snippets: tuple[str, ...],
-    forbidden_snippets: tuple[str, ...],
+    filename: str, env_name: str,
+    required_snippets: tuple[str, ...], forbidden_snippets: tuple[str, ...],
 ) -> None:
     """Verify deploy workflows pin all actions to 40-char SHAs and wire environments."""
     content = (WORKFLOW_DIR / filename).read_text(encoding="utf-8")

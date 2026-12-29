@@ -229,17 +229,13 @@ class AnalysisService:
             data_source=data_source,
         )
 
-    def _prepare_user_records(
+    def _validate_user_text_bounds(
         self,
-        texts: Sequence[str],
+        cleaned: list[str],
         mode: PrivacyMode,
-        max_text_length: int,
-    ) -> list[PostRecord]:
-        """Strip, validate, and wrap direct user-entered texts into PostRecord items."""
-        if max_text_length <= 0:
-            raise ValidationError("max_text_length must be positive.")
-        effective_max_len = min(max_text_length, 2000)
-        cleaned = [item.strip() for item in texts if item.strip()]
+        effective_max_len: int,
+    ) -> None:
+        """Validate cleaned user text count and per-item character limit."""
         if not cleaned:
             raise ValidationError("At least one non-empty text entry is required.")
         if len(cleaned) > self._settings.max_post_limit:
@@ -250,10 +246,23 @@ class AnalysisService:
             raise ValidationError(
                 f"ZKP mode supports at most {self._settings.max_zkp_posts} text entries."
             )
-        if max(len(item) for item in cleaned) > effective_max_len:
+        if max(map(len, cleaned)) > effective_max_len:
             raise ValidationError(
                 f"Text entry exceeds maximum length of {effective_max_len} characters."
             )
+
+    def _prepare_user_records(
+        self,
+        texts: Sequence[str],
+        mode: PrivacyMode,
+        max_text_length: int,
+    ) -> list[PostRecord]:
+        """Strip, validate, and wrap direct user-entered texts into PostRecord items."""
+        if max_text_length <= 0:
+            raise ValidationError("max_text_length must be positive.")
+        effective_max_len = min(max_text_length, 2000)
+        cleaned = [stripped for item in texts if (stripped := item.strip())]
+        self._validate_user_text_bounds(cleaned, mode, effective_max_len)
         return [
             PostRecord(text=item, uri=f"user://text/{idx}", source="user_text")
             for idx, item in enumerate(cleaned)
@@ -292,6 +301,29 @@ class AnalysisService:
             data_source="user_text",
         )
 
+    def _rank_candidate_posts(
+        self,
+        query_plan: QueryPlan,
+        candidates: Sequence[PostRecord],
+        effective_limit: int,
+        mode: PrivacyMode,
+    ) -> tuple[list[PostRecord], str]:
+        """Rerank fetched posts, enforce ZKP cap, and derive Bluesky data source."""
+        ranked = self._reranker.rerank(
+            query_plan.original_question,
+            candidates,
+            embedder=self._classifier,
+            limit=effective_limit,
+        )
+        if mode == "zkp":
+            ranked = ranked[: self._settings.max_zkp_posts]
+        data_source = (
+            "bluesky_public_feed_fallback"
+            if any(post.source == "public_feed_fallback" for post in ranked)
+            else "bluesky_search"
+        )
+        return ranked, data_source
+
     def analyze_question(
         self,
         question: str,
@@ -324,20 +356,9 @@ class AnalysisService:
             )
 
         _notify(progress_cb, 55, "Reranking posts by semantic relevance")
-        ranked = self._reranker.rerank(
-            query_plan.original_question,
-            candidates,
-            embedder=self._classifier,
-            limit=effective_limit,
+        ranked, data_source = self._rank_candidate_posts(
+            query_plan, candidates, effective_limit, mode
         )
-        if mode == "zkp":
-            ranked = ranked[: self._settings.max_zkp_posts]
-        data_source = (
-            "bluesky_public_feed_fallback"
-            if any(post.source == "public_feed_fallback" for post in ranked)
-            else "bluesky_search"
-        )
-
         _notify(progress_cb, 70, f"Extracting features and executing {mode} backend")
         privacy_res = self._execute_privacy_stage(ranked, mode, head_spec, custom_privacy_runner)
         _notify(progress_cb, 90, "Aggregating verified predictions")

@@ -3,456 +3,316 @@
 
 from __future__ import annotations
 
-import argparse
-import http.client
-import json
 import os
-import re
-import shutil
-import socket
-import subprocess  # nosec B404 - invokes static sys.executable streamlit CLI with shell=False
+import shutil as shutil
+import subprocess  # nosec B404 - invokes static streamlit CLI with shell=False
 import sys
-import threading
 import time
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path as Path
 from typing import Any
-from urllib.parse import urlparse
 
-DEFAULT_STREAMLIT_URL = "http://127.0.0.1:8501"
-DEFAULT_TEXT_INPUT = (
-    "I am genuinely excited and happy about privacy-preserving machine learning!"
-)
-DEFAULT_BLUESKY_QUERY = "zero knowledge proofs"
-WAKE_BUTTON_TEXT = "Yes, get this app back up!"
-DESKTOP_VIEWPORT = (1440, 900)
-MOBILE_VIEWPORT = (390, 844)
-EMOTION_LABELS: tuple[str, ...] = (
-    "anger",
-    "disgust",
-    "fear",
-    "joy",
-    "neutral",
-    "sadness",
-    "surprise",
-)
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-_BROWSER_CANDIDATES = ("helium-browser", "chromium", "chromium-browser", "google-chrome")
-_BLUESKY_OUTCOME_MARKERS = (
-    "bluesky search",
-    "public feed fallback",
-    "public_feed_fallback",
-    "bluesky_search",
-    "public.api.bsky.app",
-    "whats-hot",
-    "unavailable",
-    "no matching",
-    "0 matching",
-    "could not",
-    "blocked",
-    "rate limit",
-    "403",
-    "error",
-)
-_MODE_BADGE_MARKERS = (
-    "plaintext baseline",
-    "tenseal ckks",
-    "ezkl",
-    "plaintext",
-    "fhe",
-    "zkp",
-)
+if __package__ in {None, ""}:
+    _repo_root_str = str(Path(__file__).resolve().parents[1])
+    if _repo_root_str not in sys.path:
+        sys.path.insert(0, _repo_root_str)
+
+from scripts import streamlit_live_helpers as _h  # noqa: E402
+from scripts.streamlit_live_helpers import ViewportReport as ViewportReport  # noqa: E402
+
+_assert_actual_processing_mode = _h.assert_actual_processing_mode
+_locate_bluesky_query_input = _h.locate_bluesky_query_input
+_verify_local_python_parity = _h.verify_local_python_parity
+DEFAULT_BLUESKY_QUERY = _h.DEFAULT_BLUESKY_QUERY
+DEFAULT_STREAMLIT_URL = _h.DEFAULT_STREAMLIT_URL
+DEFAULT_TEXT_INPUT = _h.DEFAULT_TEXT_INPUT
+DESKTOP_VIEWPORT = _h.DESKTOP_VIEWPORT
+EMOTION_LABELS = _h.EMOTION_LABELS
+MOBILE_VIEWPORT = _h.MOBILE_VIEWPORT
+WAKE_BUTTON_TEXT = _h.WAKE_BUTTON_TEXT
+check_emotion_scores_parity = _h.check_emotion_scores_parity
+discover_chromium_executable = _h.discover_chromium_executable
+extract_data_source_line = _h.extract_data_source_line
+find_free_loopback_port = _h.find_free_loopback_port
+is_ignorable_cloud_console_error = _h.is_ignorable_cloud_console_error
+is_wake_button_text = _h.is_wake_button_text
+match_bluesky_outcome = _h.match_bluesky_outcome
+parse_args = _h.parse_args
+parse_emotion_scores_from_table_rows = _h.parse_emotion_scores_from_table_rows
+parse_emotion_scores_from_text = _h.parse_emotion_scores_from_text
+validate_target_url = _h.validate_target_url
+verify_local_flask_health = _h.verify_local_flask_health
+wait_for_http_ok = _h.wait_for_http_ok
 
 
-@dataclass(frozen=True, slots=True)
-class ViewportReport:
-    """Verification summary captured from one signed-out browser viewport."""
-
-    name: str
-    width: int
-    height: int
-    woke_from_sleep: bool
-    horizontal_overflow_px: int
-    console_errors: tuple[str, ...]
-    page_errors: tuple[str, ...]
-    parsed_scores: dict[str, float]
-
-
-def _parse_bool(raw_value: str) -> bool:
-    """Parse boolean CLI flag values such as true/false/1/0."""
-    normalized = raw_value.strip().lower()
-    if normalized in {"1", "true", "yes", "on"}:
-        return True
-    if normalized in {"0", "false", "no", "off"}:
-        return False
-    raise argparse.ArgumentTypeError(f"Expected boolean value, got: {raw_value!r}")
-
-
-def validate_target_url(raw_url: str, *, allow_local_http: bool = True) -> str:
-    """Validate an HTTPS deployment URL or local loopback HTTP URL."""
-    cleaned = raw_url.strip().rstrip("/")
-    parsed = urlparse(cleaned)
-    host = (parsed.hostname or "").lower()
-    if not cleaned or any(ch.isspace() for ch in cleaned) or "@" in parsed.netloc or not host:
-        raise ValueError(f"Invalid target URL: {raw_url!r}")
-    if host == "leapcell.app" or host.endswith(".leapcell.app"):
-        raise ValueError(f"Target URL must not reference retired .leapcell.app host: {raw_url!r}")
-    if parsed.scheme == "https":
-        return cleaned
-    if parsed.scheme == "http" and allow_local_http and host in _LOOPBACK_HOSTS:
-        return cleaned
-    raise ValueError(
-        f"Target URL must use HTTPS (or loopback HTTP when enabled), got: {raw_url!r}"
-    )
-
-
-def discover_chromium_executable(explicit_path: str = "") -> str | None:
-    """Resolve Chromium executable path using explicit, env, system, or Playwright default."""
-    candidate = explicit_path.strip() or os.environ.get(
-        "PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH", ""
-    ).strip()
-    if candidate:
-        resolved = Path(candidate)
-        if not resolved.is_file() or not os.access(resolved, os.X_OK):
-            raise FileNotFoundError(f"Chromium executable not found or not executable: {candidate}")
-        return str(resolved)
-
-    helium_path = Path("/usr/bin/helium-browser")
-    if helium_path.is_file() and os.access(helium_path, os.X_OK):
-        return str(helium_path)
-
-    for binary in _BROWSER_CANDIDATES:
-        found = shutil.which(binary)
-        if found:
-            return found
-    return None
-
-
-def is_wake_button_text(text: str) -> bool:
-    """Return True when text matches Streamlit Community Cloud's sleep wake CTA."""
-    return WAKE_BUTTON_TEXT.lower() in text.strip().lower()
-
-
-def normalize_emotion_scores(raw_scores: Mapping[str, float]) -> dict[str, float]:
-    """Normalize a 7-emotion mapping into canonical 0..1 probabilities."""
-    lowered = {k.strip().lower(): float(v) for k, v in raw_scores.items()}
-    missing = [label for label in EMOTION_LABELS if label not in lowered]
-    if missing:
-        raise ValueError(f"Missing emotion labels in score mapping: {missing}")
-    ordered = {label: lowered[label] for label in EMOTION_LABELS}
-    total = sum(ordered.values())
-    if max(ordered.values()) > 1.0 or total > 1.5:
-        return {label: val / 100.0 for label, val in ordered.items()}
-    return ordered
-
-
-def check_emotion_scores_parity(
-    observed: Mapping[str, float],
-    expected: Mapping[str, float],
-    *,
-    tolerance: float = 0.015,
-) -> list[str]:
-    """Return mismatch descriptions if observed scores diverge from expected beyond tolerance."""
-    norm_obs = normalize_emotion_scores(observed)
-    norm_exp = normalize_emotion_scores(expected)
-    mismatches: list[str] = []
-    for label in EMOTION_LABELS:
-        diff = abs(norm_obs[label] - norm_exp[label])
-        if diff > tolerance:
-            mismatches.append(
-                f"{label}: observed={norm_obs[label]:.4f}, expected={norm_exp[label]:.4f}"
-            )
-    return mismatches
-
-
-def _extract_score_from_cells(cells: Sequence[str]) -> float | None:
-    """Extract the first numeric score from table cells following an emotion label."""
-    for cell in cells:
-        match = re.search(r"([0-9]+(?:\.[0-9]+)?)", cell.strip())
-        if match:
-            return float(match.group(1))
-    return None
-
-
-def parse_emotion_scores_from_table_rows(rows: Sequence[Sequence[str]]) -> dict[str, float]:
-    """Extract 7-emotion scores from HTML table cell rows."""
-    parsed: dict[str, float] = {}
-    label_set = frozenset(EMOTION_LABELS)
-    for row in rows:
-        for idx, cell in enumerate(row):
-            label = cell.strip().lower()
-            if label in label_set and label not in parsed:
-                score = _extract_score_from_cells(row[idx + 1 :])
-                if score is not None:
-                    parsed[label] = score
-                break
-    return parsed
-
-
-def parse_emotion_scores_from_text(page_text: str) -> dict[str, float]:
-    """Extract 7-emotion scores from rendered page text when displayed as percentages or floats."""
-    parsed: dict[str, float] = {}
-    for label in EMOTION_LABELS:
-        pattern = re.compile(rf"\b{label}\b[^\n\r0-9]{{0,24}}([0-9]+(?:\.[0-9]+)?)\s*%?", re.I)
-        match = pattern.search(page_text)
-        if match:
-            parsed[label] = float(match.group(1))
-    return parsed
-
-
-def _find_free_loopback_port() -> int:
-    """Bind an ephemeral loopback socket briefly to reserve a free port."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
-def _http_probe(url: str, *, timeout_sec: float = 5.0) -> tuple[int, dict[str, str], bytes]:
-    """Perform a validated HTTP(S) GET probe without shell calls or external URL openers."""
-    validated = validate_target_url(url, allow_local_http=True)
-    parsed = urlparse(validated)
-    host = parsed.hostname or ""
-    path = parsed.path or "/"
-    if parsed.query:
-        path = f"{path}?{parsed.query}"
-    if parsed.scheme == "https":
-        conn: http.client.HTTPConnection = http.client.HTTPSConnection(
-            host, port=parsed.port or 443, timeout=timeout_sec
-        )
-    else:
-        conn = http.client.HTTPConnection(host, port=parsed.port or 80, timeout=timeout_sec)
+def _terminate_process(proc: subprocess.Popen[Any]) -> None:
+    """Terminate a spawned subprocess and force-kill it if it misses the deadline."""
+    proc.terminate()
     try:
-        conn.request("GET", path, headers={"Accept": "application/json,text/html,text/plain"})
-        resp = conn.getresponse()
-        body = resp.read()
-        headers = {k.lower(): v for k, v in resp.getheaders()}
-        return resp.status, headers, body
-    finally:
-        conn.close()
-
-
-def _wait_for_http_ok(url: str, *, deadline_sec: float) -> None:
-    """Poll a local or remote endpoint until HTTP 200 is returned or timeout expires."""
-    deadline = time.monotonic() + deadline_sec
-    while time.monotonic() < deadline:
-        try:
-            status, _, _ = _http_probe(url, timeout_sec=3.0)
-            if status == 200:
-                return
-        except (OSError, http.client.HTTPException):
-            pass
-        time.sleep(0.5)
-    raise TimeoutError(f"Timed out waiting for HTTP 200 at {url}")
-
-
-def verify_local_flask_health(timeout_sec: float = 20.0) -> None:
-    """Start a transient local Flask server and verify /health and / security headers."""
-    from werkzeug.serving import make_server
-
-    from zkml_emotion.config import Settings
-    from zkml_emotion.services.pipeline import AnalysisService
-    from zkml_emotion.web import create_app
-
-    settings = Settings(env="development", privacy_backend="plaintext", rate_limit_enabled=False)
-    service = AnalysisService(settings=settings)
-    service.prepare_backend("plaintext")
-    app = create_app(settings=settings, service=service)
-
-    port = _find_free_loopback_port()
-    server = make_server("127.0.0.1", port, app)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        base_url = f"http://127.0.0.1:{port}"
-        _wait_for_http_ok(f"{base_url}/health", deadline_sec=timeout_sec)
-        h_status, _, h_body = _http_probe(f"{base_url}/health", timeout_sec=5.0)
-        payload = json.loads(h_body.decode("utf-8"))
-        if h_status != 200 or payload.get("status") != "ready":
-            raise RuntimeError(f"Flask /health check failed: status={h_status} body={payload}")
-        r_status, r_headers, _ = _http_probe(f"{base_url}/", timeout_sec=5.0)
-        if r_status != 200:
-            raise RuntimeError(f"Flask GET / returned HTTP {r_status}")
-        if "content-security-policy" not in r_headers:
-            raise RuntimeError("Flask GET / missing Content-Security-Policy header.")
-        if r_headers.get("x-content-type-options", "").lower() != "nosniff":
-            raise RuntimeError("Flask GET / missing X-Content-Type-Options: nosniff.")
-    finally:
-        server.shutdown()
-        thread.join(timeout=5.0)
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
 
 
 def _start_local_streamlit(
     repo_root: Path, timeout_sec: float
-) -> tuple[subprocess.Popen[str], str]:
+) -> tuple[subprocess.Popen[bytes], str]:
     """Launch local Streamlit showcase on an ephemeral loopback port and wait until healthy."""
     app_path = repo_root / "deploy" / "streamlit" / "app.py"
     if not app_path.is_file():
         raise FileNotFoundError(f"Streamlit entrypoint not found: {app_path}")
-    port = _find_free_loopback_port()
-    cmd = [
-        sys.executable,
-        "-m",
-        "streamlit",
-        "run",
-        str(app_path),
-        "--server.address",
-        "127.0.0.1",
-        "--server.port",
-        str(port),
-        "--server.headless",
-        "true",
-        "--browser.gatherUsageStats",
-        "false",
-    ]
-    proc = subprocess.Popen(  # noqa: S603  # nosec B603 - static streamlit CLI, shell=False
-        cmd,
+    port = find_free_loopback_port()
+    proc_env = {
+        **os.environ,
+        "STREAMLIT_SERVER_ADDRESS": "127.0.0.1",
+        "STREAMLIT_SERVER_PORT": str(port),
+        "STREAMLIT_SERVER_HEADLESS": "true",
+        "STREAMLIT_BROWSER_GATHER_USAGE_STATS": "false",
+    }
+    proc = subprocess.Popen(  # noqa: S603  # nosec B603, B607
+        ["python", "-m", "streamlit", "run", "deploy/streamlit/app.py"],  # noqa: S607
+        executable=sys.executable,
         cwd=repo_root,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
+        env=proc_env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        shell=False,
     )
     base_url = f"http://127.0.0.1:{port}"
     try:
-        _wait_for_http_ok(f"{base_url}/_stcore/health", deadline_sec=timeout_sec)
+        wait_for_http_ok(f"{base_url}/_stcore/health", deadline_sec=timeout_sec)
     except Exception:
-        proc.terminate()
-        proc.wait(timeout=5)
+        _terminate_process(proc)
         raise
     return proc, base_url
 
 
-def maybe_wake_streamlit_app(page: Any, *, timeout_ms: int = 15_000) -> bool:
-    """Click Streamlit Community Cloud's sleep wake button if currently visible."""
-    button = page.get_by_role("button", name=WAKE_BUTTON_TEXT)
+def _click_wake_button(surface: Any, timeout_ms: int) -> bool:
+    """Click Streamlit Community Cloud's sleep wake button on one surface if visible."""
     try:
-        if button.count() > 0 and button.first.is_visible(timeout=2_000):
+        button = surface.get_by_role("button", name=WAKE_BUTTON_TEXT)
+        if button.count() > 0 and button.first.is_visible(timeout=1_500):
             button.first.click(timeout=timeout_ms)
-            page.wait_for_timeout(2_000)
+            surface.wait_for_timeout(2_000)
             return True
     except Exception:
         return False
     return False
 
 
-def _click_mode_selector(page: Any, label: str, timeout_ms: int) -> None:
+def maybe_wake_streamlit_app(page: Any, *, timeout_ms: int = 15_000) -> bool:
+    """Click Streamlit Community Cloud's sleep wake button across page and frames."""
+    surfaces: list[Any] = [page]
+    main_frame = getattr(page, "main_frame", None)
+    for frame in getattr(page, "frames", ()):
+        if frame is not main_frame:
+            surfaces.append(frame)
+    return any(_click_wake_button(surface, timeout_ms) for surface in surfaces)
+
+
+def _frame_has_streamlit_app(frame: Any) -> bool:
+    """Return True if a child frame hosts the Streamlit capability showcase."""
+    if "~/+/" in str(getattr(frame, "url", "") or ""):
+        return True
+    try:
+        return bool(frame.get_by_text("Analyse text").count() > 0)
+    except Exception:
+        return False
+
+
+def resolve_app_surface(page: Any) -> Any:
+    """Return the interactive Streamlit iframe on Community Cloud, or page for local runs."""
+    main_frame = getattr(page, "main_frame", None)
+    for frame in getattr(page, "frames", ()):
+        if frame is not main_frame and _frame_has_streamlit_app(frame):
+            return frame
+    return page
+
+
+def _safe_body_text(surface: Any) -> str:
+    """Read innerText from the surface body, returning empty string if detached."""
+    try:
+        return str(surface.locator("body").inner_text())
+    except Exception:
+        return ""
+
+
+def _wait_for_ready_surface(page: Any, *, timeout_ms: int) -> tuple[Any, bool]:
+    """Wake sleeping Community Cloud apps if needed and wait for the interactive surface."""
+    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    woke = False
+    while time.monotonic() < deadline:
+        if maybe_wake_streamlit_app(page, timeout_ms=timeout_ms):
+            woke = True
+        surface = resolve_app_surface(page)
+        if "analyse text" in _safe_body_text(surface).lower():
+            return surface, woke
+        page.wait_for_timeout(500)
+    raise AssertionError("Timed out waiting for Streamlit 'Analyse text' surface.")
+
+
+def _click_mode_selector(surface: Any, label: str, timeout_ms: int) -> None:
     """Select either 'Analyse text' or 'Search Bluesky' tab/control if present."""
-    tab = page.get_by_role("tab", name=label)
+    tab = surface.get_by_role("tab", name=label)
     if tab.count() > 0:
         tab.first.click(timeout=timeout_ms)
         return
-    radio = page.get_by_text(label, exact=True)
-    if radio.count() > 0:
-        radio.first.click(timeout=timeout_ms)
+    control = surface.get_by_text(label, exact=True)
+    if control.count() > 0:
+        control.first.click(timeout=timeout_ms)
 
 
-def _wait_for_text_markers(page: Any, markers: tuple[str, ...], *, timeout_ms: int) -> str:
-    """Poll body text until at least one expected lowercase marker appears."""
-    deadline = time.monotonic() + (timeout_ms / 1000.0)
-    last_text = ""
-    while time.monotonic() < deadline:
-        last_text = page.locator("body").inner_text()
-        lowered = last_text.lower()
-        if any(marker in lowered for marker in markers):
-            return last_text
-        page.wait_for_timeout(500)
-    raise AssertionError(f"Timed out waiting for any marker {markers} in Streamlit page.")
-
-
-def _wait_for_all_text_markers(page: Any, markers: tuple[str, ...], *, timeout_ms: int) -> str:
+def _wait_for_all_text_markers(surface: Any, markers: tuple[str, ...], *, timeout_ms: int) -> str:
     """Poll body text until every expected lowercase marker appears."""
     deadline = time.monotonic() + (timeout_ms / 1000.0)
     last_text = ""
     while time.monotonic() < deadline:
-        last_text = page.locator("body").inner_text()
+        last_text = _safe_body_text(surface)
         lowered = last_text.lower()
         if all(marker in lowered for marker in markers):
             return last_text
-        page.wait_for_timeout(500)
+        surface.wait_for_timeout(500)
     missing = [marker for marker in markers if marker not in last_text.lower()]
     raise AssertionError(f"Timed out waiting for markers {missing} in Streamlit page.")
 
 
-def _assert_all_emotions_rendered(page_text: str) -> None:
-    """Assert all 7 canonical Ekman emotion labels appear in rendered page text."""
-    lowered = page_text.lower()
-    missing = [label for label in EMOTION_LABELS if label not in lowered]
-    if missing:
-        raise AssertionError(f"Missing emotion labels in rendered output: {missing}")
-
-
-def _assert_actual_processing_mode(page_text: str) -> None:
-    """Assert the results section renders 'Actual Processing Mode:' with a known mode badge."""
-    lowered = page_text.lower()
-    marker = "actual processing mode:"
-    if marker not in lowered:
-        raise AssertionError("Missing 'Actual Processing Mode:' disclosure in rendered results.")
-    mode_line = lowered.split(marker, 1)[1].splitlines()[0]
-    if not any(badge in mode_line for badge in _MODE_BADGE_MARKERS):
-        raise AssertionError(
-            f"Unrecognized mode badge in 'Actual Processing Mode:' line: {mode_line!r}"
-        )
-
-
-def _locate_bluesky_query_input(page: Any) -> Any:
-    """Locate the Bluesky topic input by accessible label, falling back to text input."""
-    labeled = page.get_by_label("Topic or question")
-    if labeled.count() > 0:
-        return labeled.first
-    return page.locator('input[type="text"]').first
-
-
-def _wait_for_table_scores(page: Any, *, timeout_ms: int) -> dict[str, float]:
+def _wait_for_table_scores(surface: Any, *, timeout_ms: int) -> dict[str, float]:
     """Poll HTML table rows until all 7 emotion scores appear or timeout expires."""
     deadline = time.monotonic() + (timeout_ms / 1000.0)
     last_scores: dict[str, float] = {}
     while time.monotonic() < deadline:
-        table_rows: list[list[str]] = page.evaluate(
+        table_rows: list[list[str]] = surface.evaluate(
             "() => Array.from(document.querySelectorAll('table tr')).map("
             "tr => Array.from(tr.querySelectorAll('th,td')).map(c => c.innerText.trim()))"
         )
         last_scores = parse_emotion_scores_from_table_rows(table_rows)
         if len(last_scores) == len(EMOTION_LABELS):
             return last_scores
-        page.wait_for_timeout(250)
+        surface.wait_for_timeout(250)
     return last_scores
 
 
-def _verify_text_analysis_flow(page: Any, text_input: str, timeout_ms: int) -> dict[str, float]:
+def _verify_text_analysis_flow(surface: Any, text_input: str, timeout_ms: int) -> dict[str, float]:
     """Run 'Analyse text' with fresh visitor text and verify rendered outputs."""
-    _click_mode_selector(page, "Analyse text", timeout_ms)
-    textarea = page.locator("textarea").first
+    _click_mode_selector(surface, "Analyse text", timeout_ms)
+    textarea = surface.locator("textarea").first
     textarea.wait_for(state="visible", timeout=timeout_ms)
     textarea.fill(text_input, timeout=timeout_ms)
-    submit_btn = page.locator('button:not([role="tab"])').filter(has_text="Analyse text").first
-    submit_btn.click(timeout=timeout_ms)
-
-    _wait_for_text_markers(page, ("user-entered text",), timeout_ms=timeout_ms)
+    surface.locator('button:not([role="tab"])').filter(has_text="Analyse text").first.click(
+        timeout=timeout_ms
+    )
     body_text = _wait_for_all_text_markers(
-        page,
+        surface,
         ("user-entered text", "actual processing mode:", *EMOTION_LABELS),
         timeout_ms=timeout_ms,
     )
     _assert_actual_processing_mode(body_text)
-    _assert_all_emotions_rendered(body_text)
-    table_scores = _wait_for_table_scores(page, timeout_ms=timeout_ms)
+    table_scores = _wait_for_table_scores(surface, timeout_ms=timeout_ms)
     if len(table_scores) == len(EMOTION_LABELS):
         return table_scores
     return parse_emotion_scores_from_text(body_text)
 
 
-def _verify_bluesky_flow(page: Any, query: str, timeout_ms: int) -> None:
-    """Run 'Search Bluesky' and verify honest source labeling or failure fallback notice."""
-    _click_mode_selector(page, "Search Bluesky", timeout_ms)
-    query_input = _locate_bluesky_query_input(page)
+def _capture_alert_texts(surface: Any) -> tuple[str, ...]:
+    """Collect trimmed innerText values from rendered Streamlit alert banners."""
+    try:
+        raw = surface.locator('[data-testid="stAlert"]').all_inner_texts()
+        return tuple(str(item).strip() for item in raw if str(item).strip())
+    except Exception:
+        return ()
+
+
+def _wait_for_bluesky_outcome(
+    surface: Any,
+    *,
+    prior_alerts: tuple[str, ...],
+    prior_data_source: str,
+    timeout_ms: int,
+) -> str:
+    """Poll until a fresh Bluesky data source or Bluesky-specific alert renders."""
+    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    while time.monotonic() < deadline:
+        outcome = match_bluesky_outcome(
+            _safe_body_text(surface),
+            _capture_alert_texts(surface),
+            prior_alerts=prior_alerts,
+            prior_data_source=prior_data_source,
+        )
+        if outcome is not None:
+            return outcome
+        surface.wait_for_timeout(500)
+    raise AssertionError("Timed out waiting for Bluesky search outcome or unavailability notice.")
+
+
+def _verify_bluesky_flow(surface: Any, query: str, timeout_ms: int) -> None:
+    """Run 'Search Bluesky' and verify honest source labeling or unavailability notice."""
+    prior_alerts = _capture_alert_texts(surface)
+    prior_source = extract_data_source_line(_safe_body_text(surface))
+    _click_mode_selector(surface, "Search Bluesky", timeout_ms)
+    query_input = _locate_bluesky_query_input(surface)
     query_input.wait_for(state="visible", timeout=timeout_ms)
     query_input.fill(query, timeout=timeout_ms)
-    submit_btn = page.locator('button:not([role="tab"])').filter(has_text="Search Bluesky").first
-    submit_btn.click(timeout=timeout_ms)
+    surface.locator('button:not([role="tab"])').filter(has_text="Search Bluesky").first.click(
+        timeout=timeout_ms
+    )
+    _wait_for_bluesky_outcome(
+        surface, prior_alerts=prior_alerts, prior_data_source=prior_source, timeout_ms=timeout_ms
+    )
+    _click_mode_selector(surface, "Analyse text", timeout_ms)
+    surface.locator("textarea").first.wait_for(state="visible", timeout=timeout_ms)
 
-    _wait_for_text_markers(page, _BLUESKY_OUTCOME_MARKERS, timeout_ms=timeout_ms)
-    _click_mode_selector(page, "Analyse text", timeout_ms)
-    page.locator("textarea").first.wait_for(state="visible", timeout=timeout_ms)
+
+def _measure_overflow_px(page: Any, surface: Any) -> int:
+    """Measure horizontal overflow across the outer page and Streamlit app surface."""
+    expr = "() => Math.max(0, document.documentElement.scrollWidth - window.innerWidth)"
+    outer = int(page.evaluate(expr))
+    inner = int(surface.evaluate(expr)) if surface is not page else 0
+    return max(outer, inner)
+
+
+def _assert_viewport_clean(
+    name: str,
+    viewport: tuple[int, int],
+    overflow_px: int,
+    page_errors: list[str],
+    console_errors: list[str],
+) -> None:
+    """Assert zero browser errors and zero mobile horizontal overflow."""
+    if name == "mobile" and overflow_px > 2:
+        width, height = viewport
+        raise AssertionError(
+            f"Mobile viewport ({width}x{height}) has horizontal overflow: {overflow_px}px"
+        )
+    if page_errors or console_errors:
+        raise AssertionError(
+            f"Browser errors on {name}: page_errors={page_errors}, console={console_errors}"
+        )
+
+
+def _attach_error_listeners(page: Any, target_url: str) -> tuple[list[str], list[str]]:
+    """Attach pageerror and console error listeners to a Playwright page."""
+    page_errors: list[str] = []
+    console_errors: list[str] = []
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    page.on(
+        "console",
+        lambda msg: (
+            console_errors.append(msg.text)
+            if msg.type == "error" and not is_ignorable_cloud_console_error(msg.text, target_url)
+            else None
+        ),
+    )
+    return page_errors, console_errors
+
+
+def _navigate_to_target(page: Any, target_url: str, timeout_ms: int) -> None:
+    """Navigate to target URL, tolerating Streamlit Cloud auth redirect aborts."""
+    try:
+        page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
+    except Exception as exc:
+        if "err_aborted" not in str(exc).lower():
+            raise
+        page.goto(target_url, wait_until="commit", timeout=timeout_ms)
 
 
 def _verify_single_viewport(
@@ -467,41 +327,20 @@ def _verify_single_viewport(
 ) -> ViewportReport:
     """Open a clean signed-out context and verify desktop or mobile Streamlit flows."""
     timeout_ms = int(timeout_sec * 1000)
-    width, height = viewport
-    context = browser.new_context(viewport={"width": width, "height": height})
-    page_errors: list[str] = []
-    console_errors: list[str] = []
+    context = browser.new_context(viewport={"width": viewport[0], "height": viewport[1]})
     try:
         page = context.new_page()
-        page.on("pageerror", lambda err: page_errors.append(str(err)))
-        page.on(
-            "console",
-            lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
-        )
-        page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
-        woke = maybe_wake_streamlit_app(page, timeout_ms=timeout_ms)
-        _wait_for_text_markers(page, ("analyse text",), timeout_ms=timeout_ms)
-
-        parsed_scores = _verify_text_analysis_flow(page, text_input, timeout_ms)
-        _verify_bluesky_flow(page, bluesky_query, timeout_ms)
-
-        overflow_px = int(
-            page.evaluate(
-                "() => Math.max(0, document.documentElement.scrollWidth - window.innerWidth)"
-            )
-        )
-        if name == "mobile" and overflow_px > 2:
-            raise AssertionError(
-                f"Mobile viewport ({width}x{height}) has horizontal overflow: {overflow_px}px"
-            )
-        if page_errors or console_errors:
-            raise AssertionError(
-                f"Browser errors on {name}: page_errors={page_errors}, console={console_errors}"
-            )
+        page_errors, console_errors = _attach_error_listeners(page, target_url)
+        _navigate_to_target(page, target_url, timeout_ms)
+        surface, woke = _wait_for_ready_surface(page, timeout_ms=timeout_ms)
+        parsed_scores = _verify_text_analysis_flow(surface, text_input, timeout_ms)
+        _verify_bluesky_flow(surface, bluesky_query, timeout_ms)
+        overflow_px = _measure_overflow_px(page, surface)
+        _assert_viewport_clean(name, viewport, overflow_px, page_errors, console_errors)
         return ViewportReport(
             name=name,
-            width=width,
-            height=height,
+            width=viewport[0],
+            height=viewport[1],
             woke_from_sleep=woke,
             horizontal_overflow_px=overflow_px,
             console_errors=tuple(console_errors),
@@ -512,20 +351,45 @@ def _verify_single_viewport(
         context.close()
 
 
-def _verify_local_python_parity(text_input: str, parsed_scores: Mapping[str, float]) -> None:
-    """Assert numerical parity between browser output and AnalysisService.analyze_texts."""
-    if len(parsed_scores) != len(EMOTION_LABELS):
-        raise AssertionError(
-            f"Expected 7 parsed emotion scores for parity check, got: {sorted(parsed_scores)}"
-        )
-    from zkml_emotion.config import Settings
-    from zkml_emotion.services.pipeline import AnalysisService
+def _run_viewports(
+    pw: Any,
+    launch_kwargs: dict[str, Any],
+    target_url: str,
+    *,
+    start_local: bool,
+    text_input: str,
+    bluesky_query: str,
+    timeout_sec: float,
+) -> list[ViewportReport]:
+    """Launch Chromium once and run signed-out desktop and mobile viewport checks."""
+    reports: list[ViewportReport] = []
+    browser = pw.chromium.launch(**launch_kwargs)
+    try:
+        for vp_name, dims in (("desktop", DESKTOP_VIEWPORT), ("mobile", MOBILE_VIEWPORT)):
+            report = _verify_single_viewport(
+                browser,
+                target_url,
+                name=vp_name,
+                viewport=dims,
+                text_input=text_input,
+                bluesky_query=bluesky_query,
+                timeout_sec=timeout_sec,
+            )
+            if start_local:
+                _verify_local_python_parity(text_input, report.parsed_scores)
+            reports.append(report)
+    finally:
+        browser.close()
+    return reports
 
-    service = AnalysisService(settings=Settings(env="development", privacy_backend="plaintext"))
-    expected = service.analyze_texts([text_input], backend_mode="plaintext")
-    mismatches = check_emotion_scores_parity(parsed_scores, expected.emotion_scores)
-    if mismatches:
-        raise AssertionError(f"Browser vs Python parity mismatch: {mismatches}")
+
+def _build_launch_kwargs(executable_path: str, headed: bool) -> dict[str, Any]:
+    """Build Chromium launch options from explicit/discovered executable path."""
+    browser_bin = discover_chromium_executable(executable_path)
+    kwargs: dict[str, Any] = {"headless": not headed}
+    if browser_bin:
+        kwargs["executable_path"] = browser_bin
+    return kwargs
 
 
 def run_browser_verification(
@@ -546,57 +410,24 @@ def run_browser_verification(
     if check_flask:
         verify_local_flask_health(timeout_sec=min(timeout_sec, 30.0))
 
-    browser_bin = discover_chromium_executable(executable_path)
-    proc: subprocess.Popen[str] | None = None
+    launch_kwargs = _build_launch_kwargs(executable_path, headed)
     target_url = validate_target_url(url, allow_local_http=True)
-    if start_local:
-        proc, target_url = _start_local_streamlit(repo_root, timeout_sec=timeout_sec)
-
+    proc = _start_local_streamlit(repo_root, timeout_sec=timeout_sec) if start_local else None
     try:
-        launch_kwargs: dict[str, Any] = {"headless": not headed}
-        if browser_bin:
-            launch_kwargs["executable_path"] = browser_bin
-
-        reports: list[ViewportReport] = []
+        actual_url = proc[1] if proc is not None else target_url
         with sync_playwright() as pw:
-            browser = pw.chromium.launch(**launch_kwargs)
-            try:
-                for vp_name, dims in (("desktop", DESKTOP_VIEWPORT), ("mobile", MOBILE_VIEWPORT)):
-                    report = _verify_single_viewport(
-                        browser,
-                        target_url,
-                        name=vp_name,
-                        viewport=dims,
-                        text_input=text_input,
-                        bluesky_query=bluesky_query,
-                        timeout_sec=timeout_sec,
-                    )
-                    if start_local:
-                        _verify_local_python_parity(text_input, report.parsed_scores)
-                    reports.append(report)
-            finally:
-                browser.close()
-        return reports
+            return _run_viewports(
+                pw,
+                launch_kwargs,
+                actual_url,
+                start_local=start_local,
+                text_input=text_input,
+                bluesky_query=bluesky_query,
+                timeout_sec=timeout_sec,
+            )
     finally:
         if proc is not None:
-            proc.terminate()
-            proc.wait(timeout=5)
-
-
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse CLI options for Streamlit live browser verification."""
-    parser = argparse.ArgumentParser(
-        description="Verify live or local Streamlit showcase across desktop and mobile views."
-    )
-    parser.add_argument("--url", default=DEFAULT_STREAMLIT_URL)
-    parser.add_argument("--start-local", action="store_true")
-    parser.add_argument("--check-flask", action="store_true")
-    parser.add_argument("--headed", nargs="?", const=True, default=False, type=_parse_bool)
-    parser.add_argument("--executable-path", default="")
-    parser.add_argument("--text-input", default=DEFAULT_TEXT_INPUT)
-    parser.add_argument("--bluesky-query", default=DEFAULT_BLUESKY_QUERY)
-    parser.add_argument("--timeout-sec", type=float, default=90.0)
-    return parser.parse_args(argv)
+            _terminate_process(proc[0])
 
 
 def main(argv: list[str] | None = None) -> int:

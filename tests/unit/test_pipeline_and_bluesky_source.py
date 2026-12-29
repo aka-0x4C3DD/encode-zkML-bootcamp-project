@@ -91,8 +91,8 @@ def test_model_defaults_for_post_source_and_analysis_data_source() -> None:
     assert result.data_source == "bluesky_search"
 
 
-def test_bluesky_client_tags_search_and_fallback_sources_and_errors() -> None:
-    """Verify BlueskyClient tags search vs public_feed_fallback and raises on empty/outage."""
+def test_bluesky_client_tags_search_source() -> None:
+    """Verify BlueskyClient tags normal searchPosts results with source='search'."""
     raw_item = SimpleNamespace(
         uri="at://post/1",
         record=SimpleNamespace(text="zkML privacy rocks", created_at="2026-01-01T00:00:00Z"),
@@ -103,9 +103,7 @@ def test_bluesky_client_tags_search_and_fallback_sources_and_errors() -> None:
         == "public_feed_fallback"
     )
 
-    search_feed = SimpleNamespace(
-        search_posts=lambda **_kw: SimpleNamespace(posts=[raw_item]),
-    )
+    search_feed = SimpleNamespace(search_posts=lambda **_kw: SimpleNamespace(posts=[raw_item]))
     search_client = BlueskyClient(
         client_factory=lambda **_: SimpleNamespace(
             app=SimpleNamespace(bsky=SimpleNamespace(feed=search_feed))
@@ -116,13 +114,16 @@ def test_bluesky_client_tags_search_and_fallback_sources_and_errors() -> None:
     assert len(search_posts) == 1
     assert search_posts[0].source == "search"
 
-    def _fail_search(**_kw: object) -> None:
-        raise TimeoutError("search blocked")
 
-    fallback_item = SimpleNamespace(post=raw_item)
+def test_bluesky_client_tags_fallback_source() -> None:
+    """Verify public_feed_fallback tagging and ExternalServiceError on 0 topic matches."""
+    raw_item = SimpleNamespace(
+        uri="at://post/1",
+        record=SimpleNamespace(text="zkML privacy rocks", created_at="2026-01-01T00:00:00Z"),
+    )
     fallback_feed = SimpleNamespace(
-        search_posts=_fail_search,
-        get_feed=lambda **_kw: SimpleNamespace(feed=[fallback_item]),
+        search_posts=lambda **_kw: (_ for _ in ()).throw(TimeoutError("search blocked")),
+        get_feed=lambda **_kw: SimpleNamespace(feed=[SimpleNamespace(post=raw_item)]),
     )
     fallback_client = BlueskyClient(
         client_factory=lambda **_: SimpleNamespace(
@@ -145,8 +146,11 @@ def test_bluesky_client_tags_search_and_fallback_sources_and_errors() -> None:
             )
         )
 
+
+def test_bluesky_client_fallback_outage_raises() -> None:
+    """Verify ExternalServiceError is raised when both searchPosts and getFeed fail."""
     broken_feed = SimpleNamespace(
-        search_posts=_fail_search,
+        search_posts=lambda **_kw: (_ for _ in ()).throw(TimeoutError("search blocked")),
         get_feed=lambda **_kw: (_ for _ in ()).throw(RuntimeError("feed down")),
     )
     broken_client = BlueskyClient(
@@ -172,7 +176,7 @@ def test_reranker_preserves_post_source() -> None:
 
 
 def test_analyze_question_data_source_and_custom_runner(tmp_path: Path) -> None:
-    """Verify analyze_question sets data_source for search, fallback, empty, and custom runner."""
+    """Verify analyze_question sets data_source for search, fallback, and custom runner."""
     svc_search, spec = _make_service(
         tmp_path / "s1",
         posts=[PostRecord(text="Happy zkML launch!", uri="at://1", source="search")],
@@ -218,6 +222,9 @@ def test_analyze_question_data_source_and_custom_runner(tmp_path: Path) -> None:
     assert res_fallback.privacy["verified"] is True
     assert seen_shapes == [(1, spec.input_dim)]
 
+
+def test_analyze_question_empty_and_upstream_failure(tmp_path: Path) -> None:
+    """Verify analyze_question handles empty results and propagates ExternalServiceError."""
     empty_fetcher = FakePostFetcher(posts=[])
     empty_fetcher.posts = []
     svc_empty, _ = _make_service(tmp_path / "s3", fetcher=empty_fetcher)
@@ -234,9 +241,9 @@ def test_analyze_question_data_source_and_custom_runner(tmp_path: Path) -> None:
         svc_fail.analyze_question("zkML launch", limit=1, backend_mode="plaintext")
 
 
-def test_analyze_texts_plaintext_and_custom_privacy_runner(tmp_path: Path) -> None:
-    """Verify analyze_texts strips blanks, preserves order, and executes both runners."""
-    svc, spec = _make_service(tmp_path)
+def test_analyze_texts_plaintext_strips_blanks(tmp_path: Path) -> None:
+    """Verify analyze_texts strips blank entries, preserves order, and sets user_text."""
+    svc, _ = _make_service(tmp_path)
     progress_events: list[tuple[int, str]] = []
 
     res = svc.analyze_texts(
@@ -264,6 +271,10 @@ def test_analyze_texts_plaintext_and_custom_privacy_runner(tmp_path: Path) -> No
     assert payload["data_source"] == "user_text"
     assert payload["success"] is True
 
+
+def test_analyze_texts_custom_privacy_runner(tmp_path: Path) -> None:
+    """Verify analyze_texts passes extracted features to custom_privacy_runner."""
+    svc, spec = _make_service(tmp_path)
     captured: dict[str, np.ndarray] = {}
 
     def _custom_fhe(
@@ -294,8 +305,8 @@ def test_analyze_texts_plaintext_and_custom_privacy_runner(tmp_path: Path) -> No
     assert captured["features"].shape == (1, spec.input_dim)
 
 
-def test_analyze_texts_validation_and_zkp_guards(tmp_path: Path) -> None:
-    """Verify analyze_texts rejects blank, oversized, over-limit, and unverified ZKP inputs."""
+def test_analyze_texts_validation_errors(tmp_path: Path) -> None:
+    """Verify analyze_texts rejects blank, oversized, and over-limit inputs."""
     svc, _ = _make_service(tmp_path, max_post_limit=4, max_zkp_posts=1)
 
     with pytest.raises(ValidationError, match="At least one non-empty text"):
@@ -318,6 +329,11 @@ def test_analyze_texts_validation_and_zkp_guards(tmp_path: Path) -> None:
 
     with pytest.raises(ValidationError, match="At most 4 text entries"):
         svc.analyze_texts(["a", "b", "c", "d", "e"], backend_mode="plaintext")
+
+
+def test_analyze_texts_zkp_guards(tmp_path: Path) -> None:
+    """Verify analyze_texts rejects over-limit ZKP requests and unverified ZKP proofs."""
+    svc, _ = _make_service(tmp_path, max_post_limit=4, max_zkp_posts=1)
 
     with pytest.raises(ValidationError, match="ZKP mode supports at most 1 text entries"):
         svc.analyze_texts(["first", "second"], backend_mode="zkp")
