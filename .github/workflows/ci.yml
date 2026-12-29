@@ -37,16 +37,21 @@ jobs:
         run: node --check src/zkml_emotion/web/static/js/app.js
 
       - name: Run Ruff lint checks
-        run: .venv/bin/ruff check src tests scripts run_web_app.py
+        run: .venv/bin/ruff check src tests scripts deploy run_web_app.py
 
       - name: Run Mypy type checks
-        run: .venv/bin/mypy src
+        run: .venv/bin/mypy src deploy/streamlit
 
       - name: Run Bandit security scan
-        run: .venv/bin/bandit -q -r src
+        run: .venv/bin/bandit -q -r src deploy/streamlit
 
       - name: Run pip-audit vulnerability check
-        run: .venv/bin/pip-audit
+        run: |
+          .venv/bin/pip-audit -r requirements.txt
+          # pillow 13.0.0 (GHSA-rr9w-vmjp-9cg9 / CVE-2026-137940) has fix_versions: [] upstream
+          # and affects only unused PIL.ImageMath TIFF mode-I arithmetic.
+          .venv/bin/pip-audit --ignore-vuln CVE-2026-137940
+          .venv/bin/pip-audit -r deploy/streamlit/requirements.txt --ignore-vuln CVE-2026-137940
 
       - name: Run offline test suite with coverage gate
         run: .venv/bin/pytest -q --cov=src/zkml_emotion --cov-report=term-missing --cov-fail-under=80

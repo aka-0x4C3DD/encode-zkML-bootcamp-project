@@ -50,6 +50,7 @@ class SemanticPostReranker:
                     uri=post.uri,
                     created_at=post.created_at,
                     similarity_score=round(float(sims[idx]), 6),
+                    source=post.source,
                 ),
             )
             for idx, post in enumerate(posts)

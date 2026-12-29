@@ -9,8 +9,10 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from zkml_emotion.config import Settings
-from zkml_emotion.domain.exceptions import PrivacyBackendError
+from zkml_emotion.domain.exceptions import PrivacyBackendError, ValidationError
 from zkml_emotion.domain.models import (
     EMOTION_COLORS,
     EMOTION_LABELS,
@@ -138,6 +140,7 @@ class AnalysisService:
         query_plan: QueryPlan,
         mode: PrivacyMode,
         head_spec: ClassificationHeadSpec,
+        data_source: str = "bluesky_search",
     ) -> AnalysisResult:
         """Build an empty AnalysisResult when no Bluesky posts match."""
         empty_counts = {label: 0 for label in EMOTION_LABELS}
@@ -160,6 +163,7 @@ class AnalysisService:
             },
             classifier_profile=self._classifier.profile_name,
             head_architecture=head_spec.architecture,
+            data_source=data_source,
         )
 
     def _run_privacy_stage(
@@ -178,6 +182,148 @@ class AnalysisService:
             raise PrivacyBackendError("Zero-knowledge proof verification failed.")
         return privacy_res
 
+    def _execute_privacy_stage(
+        self,
+        records: Sequence[PostRecord],
+        mode: PrivacyMode,
+        head_spec: ClassificationHeadSpec,
+        custom_privacy_runner: Callable[
+            [np.ndarray, ClassificationHeadSpec], PrivacyExecutionResult
+        ]
+        | None = None,
+    ) -> PrivacyExecutionResult:
+        """Execute either custom privacy runner or configured backend and verify ZKP."""
+        if custom_privacy_runner is None:
+            return self._run_privacy_stage(records, mode, head_spec)
+        features = self._classifier.extract_features([post.text for post in records])
+        privacy_res = custom_privacy_runner(features, head_spec)
+        if privacy_res.mode == "zkp" and not privacy_res.verified:
+            raise PrivacyBackendError("Zero-knowledge proof verification failed.")
+        return privacy_res
+
+    def _build_analysis_result(
+        self,
+        query_plan: QueryPlan,
+        ranked: Sequence[PostRecord],
+        fetched_count: int,
+        privacy_res: PrivacyExecutionResult,
+        head_spec: ClassificationHeadSpec,
+        data_source: str,
+    ) -> AnalysisResult:
+        """Aggregate logits into a complete AnalysisResult."""
+        agg = self._classifier.aggregate_from_logits(ranked, privacy_res.logits)
+        return AnalysisResult(
+            question=query_plan.original_question,
+            query_plan=query_plan,
+            post_count=len(ranked),
+            fetched_count=fetched_count,
+            overall_emotion=agg.overall_emotion,
+            emotion_counts=agg.emotion_counts,
+            emotion_scores=agg.emotion_scores,
+            colors=agg.colors,
+            emotions_data=agg.emotions_data,
+            sample_posts=[post.text for post in ranked],
+            privacy=_privacy_result_payload(privacy_res),
+            classifier_profile=self._classifier.profile_name,
+            head_architecture=head_spec.architecture,
+            data_source=data_source,
+        )
+
+    def _validate_user_text_bounds(
+        self,
+        cleaned: list[str],
+        mode: PrivacyMode,
+        effective_max_len: int,
+    ) -> None:
+        """Validate cleaned user text count and per-item character limit."""
+        if not cleaned:
+            raise ValidationError("At least one non-empty text entry is required.")
+        if len(cleaned) > self._settings.max_post_limit:
+            raise ValidationError(
+                f"At most {self._settings.max_post_limit} text entries are allowed per request."
+            )
+        if mode == "zkp" and len(cleaned) > self._settings.max_zkp_posts:
+            raise ValidationError(
+                f"ZKP mode supports at most {self._settings.max_zkp_posts} text entries."
+            )
+        if max(map(len, cleaned)) > effective_max_len:
+            raise ValidationError(
+                f"Text entry exceeds maximum length of {effective_max_len} characters."
+            )
+
+    def _prepare_user_records(
+        self,
+        texts: Sequence[str],
+        mode: PrivacyMode,
+        max_text_length: int,
+    ) -> list[PostRecord]:
+        """Strip, validate, and wrap direct user-entered texts into PostRecord items."""
+        if max_text_length <= 0:
+            raise ValidationError("max_text_length must be positive.")
+        effective_max_len = min(max_text_length, 2000)
+        cleaned = [stripped for item in texts if (stripped := item.strip())]
+        self._validate_user_text_bounds(cleaned, mode, effective_max_len)
+        return [
+            PostRecord(text=item, uri=f"user://text/{idx}", source="user_text")
+            for idx, item in enumerate(cleaned)
+        ]
+
+    def analyze_texts(
+        self,
+        texts: Sequence[str],
+        *,
+        backend_mode: PrivacyMode | None = None,
+        question_label: str = "Direct text analysis",
+        max_text_length: int = 1500,
+        progress_cb: Callable[[int, str], None] | None = None,
+        custom_privacy_runner: Callable[
+            [np.ndarray, ClassificationHeadSpec], PrivacyExecutionResult
+        ]
+        | None = None,
+    ) -> AnalysisResult:
+        """Analyze visitor-entered texts directly via the shared classifier and privacy stages."""
+        mode = backend_mode or self._settings.privacy_backend
+        _notify(progress_cb, 20, "Validating user-entered texts")
+        records = self._prepare_user_records(texts, mode, max_text_length)
+        label = question_label.strip() or "Direct text analysis"
+        query_plan = QueryPlan(original_question=label, primary_query=label)
+        head_spec = self._classifier.head_spec()
+
+        _notify(progress_cb, 60, f"Extracting features and executing {mode} backend")
+        privacy_res = self._execute_privacy_stage(records, mode, head_spec, custom_privacy_runner)
+        _notify(progress_cb, 90, "Aggregating verified predictions")
+        return self._build_analysis_result(
+            query_plan=query_plan,
+            ranked=records,
+            fetched_count=len(records),
+            privacy_res=privacy_res,
+            head_spec=head_spec,
+            data_source="user_text",
+        )
+
+    def _rank_candidate_posts(
+        self,
+        query_plan: QueryPlan,
+        candidates: Sequence[PostRecord],
+        effective_limit: int,
+        mode: PrivacyMode,
+    ) -> tuple[list[PostRecord], str]:
+        """Rerank fetched posts, enforce ZKP cap, and derive Bluesky data source."""
+        ranked = self._reranker.rerank(
+            query_plan.original_question,
+            candidates,
+            embedder=self._classifier,
+            limit=effective_limit,
+        )
+        if mode == "zkp":
+            ranked = ranked[: self._settings.max_zkp_posts]
+        data_source = (
+            "bluesky_public_feed_fallback"
+            if any(post.source == "public_feed_fallback" for post in ranked)
+            else "bluesky_search"
+        )
+        return ranked, data_source
+
     def analyze_question(
         self,
         question: str,
@@ -185,6 +331,10 @@ class AnalysisService:
         backend_mode: PrivacyMode | None = None,
         credentials: tuple[str, str] | None = None,
         progress_cb: Callable[[int, str], None] | None = None,
+        custom_privacy_runner: Callable[
+            [np.ndarray, ClassificationHeadSpec], PrivacyExecutionResult
+        ]
+        | None = None,
     ) -> AnalysisResult:
         """Run query planning, Bluesky fetch, semantic reranking, and private inference."""
         mode = backend_mode or self._settings.privacy_backend
@@ -201,36 +351,24 @@ class AnalysisService:
         )
         head_spec = self._classifier.head_spec()
         if not candidates:
-            return self._empty_analysis_result(query_plan, mode, head_spec)
+            return self._empty_analysis_result(
+                query_plan, mode, head_spec, data_source="bluesky_search"
+            )
 
         _notify(progress_cb, 55, "Reranking posts by semantic relevance")
-        ranked = self._reranker.rerank(
-            query_plan.original_question,
-            candidates,
-            embedder=self._classifier,
-            limit=effective_limit,
+        ranked, data_source = self._rank_candidate_posts(
+            query_plan, candidates, effective_limit, mode
         )
-        if mode == "zkp":
-            ranked = ranked[: self._settings.max_zkp_posts]
-
         _notify(progress_cb, 70, f"Extracting features and executing {mode} backend")
-        privacy_res = self._run_privacy_stage(ranked, mode, head_spec)
+        privacy_res = self._execute_privacy_stage(ranked, mode, head_spec, custom_privacy_runner)
         _notify(progress_cb, 90, "Aggregating verified predictions")
-        agg = self._classifier.aggregate_from_logits(ranked, privacy_res.logits)
-        return AnalysisResult(
-            question=query_plan.original_question,
+        return self._build_analysis_result(
             query_plan=query_plan,
-            post_count=len(ranked),
+            ranked=ranked,
             fetched_count=len(candidates),
-            overall_emotion=agg.overall_emotion,
-            emotion_counts=agg.emotion_counts,
-            emotion_scores=agg.emotion_scores,
-            colors=agg.colors,
-            emotions_data=agg.emotions_data,
-            sample_posts=[post.text for post in ranked],
-            privacy=_privacy_result_payload(privacy_res),
-            classifier_profile=self._classifier.profile_name,
-            head_architecture=head_spec.architecture,
+            privacy_res=privacy_res,
+            head_spec=head_spec,
+            data_source=data_source,
         )
 
 

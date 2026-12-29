@@ -162,7 +162,10 @@ class BlueskyClient:
             raise original_exc from None
 
         raw_feed = getattr(response, "feed", None) or []
-        posts = _extract_posts_from_items([getattr(entry, "post", None) for entry in raw_feed])
+        posts = _extract_posts_from_items(
+            [getattr(entry, "post", None) for entry in raw_feed],
+            source="public_feed_fallback",
+        )
         relevant = _filter_topic_relevant_posts(posts, query_plan)
         deduped: list[PostRecord] = []
         self._append_unique_posts(relevant, deduped, set(), fetch_budget)
@@ -258,7 +261,10 @@ def _extract_posts(response: Any) -> list[PostRecord]:
     return _extract_posts_from_items(raw_posts)
 
 
-def _extract_posts_from_items(raw_posts: list[Any]) -> list[PostRecord]:
+def _extract_posts_from_items(
+    raw_posts: list[Any],
+    source: str = "search",
+) -> list[PostRecord]:
     """Normalize a sequence of ATProto post objects into PostRecord items."""
     extracted: list[PostRecord] = []
     for post in raw_posts:
@@ -270,6 +276,7 @@ def _extract_posts_from_items(raw_posts: list[Any]) -> list[PostRecord]:
                     text=text.strip(),
                     uri=str(getattr(post, "uri", "") or ""),
                     created_at=str(getattr(record, "created_at", "") or ""),
+                    source=source,
                 )
             )
     return extracted
