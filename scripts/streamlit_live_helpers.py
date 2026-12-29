@@ -328,7 +328,8 @@ def assert_actual_processing_mode(page_text: str) -> None:
     marker = "actual processing mode:"
     if marker not in lowered:
         raise AssertionError("Missing 'Actual Processing Mode:' disclosure in rendered results.")
-    mode_line = lowered.split(marker, 1)[1].splitlines()[0]
+    tail_lines = lowered.split(marker, 1)[1].splitlines()
+    mode_line = tail_lines[0] if tail_lines else ""
     if not any(badge in mode_line for badge in MODE_BADGE_MARKERS):
         raise AssertionError(
             f"Unrecognized mode badge in 'Actual Processing Mode:' line: {mode_line!r}"

@@ -5,15 +5,20 @@ from __future__ import annotations
 import json
 import re
 import shutil
-import subprocess  # nosec B404 - imported only for TimeoutExpired class in unit test
 import sys
 from pathlib import Path
+from subprocess import TimeoutExpired  # nosec B404 - exception class only in unit test
 from typing import Any
 from urllib.parse import urlparse
 
 import pytest
 
-from scripts import build_pages, verify_live_deployment, verify_streamlit_live
+from scripts import (
+    build_pages,
+    streamlit_live_helpers,
+    verify_live_deployment,
+    verify_streamlit_live,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_DIR = REPO_ROOT / ".github" / "workflows"
@@ -281,14 +286,14 @@ def test_verify_streamlit_live_browser_discovery(
     with pytest.raises(FileNotFoundError):
         verify_streamlit_live.discover_chromium_executable(str(tmp_path / "missing-browser"))
     monkeypatch.delenv("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH", raising=False)
-    monkeypatch.setattr(verify_streamlit_live.Path, "is_file", lambda _self: False)
+    monkeypatch.setattr(streamlit_live_helpers.Path, "is_file", lambda _self: False)
     monkeypatch.setattr(
-        verify_streamlit_live.shutil,
+        streamlit_live_helpers.shutil,
         "which",
         lambda name: "/usr/bin/chromium" if name == "chromium" else None,
     )
     assert verify_streamlit_live.discover_chromium_executable() == "/usr/bin/chromium"
-    monkeypatch.setattr(verify_streamlit_live.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(streamlit_live_helpers.shutil, "which", lambda _name: None)
     assert verify_streamlit_live.discover_chromium_executable() is None
 
 
@@ -404,7 +409,7 @@ def test_verify_streamlit_live_terminate_process_force_kills_hung_child() -> Non
             del timeout
             self.calls.append("wait")
             if self.calls.count("wait") == 1:
-                raise subprocess.TimeoutExpired(cmd="streamlit", timeout=5)
+                raise TimeoutExpired("streamlit", 5)
             return 0
 
         def kill(self) -> None:
@@ -423,6 +428,8 @@ def test_verify_streamlit_live_mode_disclosure_and_bluesky_locator() -> None:
     )
     with pytest.raises(AssertionError, match="Actual Processing Mode"):
         verify_streamlit_live._assert_actual_processing_mode("Plaintext Baseline [Available]")
+    with pytest.raises(AssertionError, match="Unrecognized mode badge"):
+        verify_streamlit_live._assert_actual_processing_mode("Actual Processing Mode:")
 
     class _FakeInputPage:
         def __init__(self, label_count: int) -> None:

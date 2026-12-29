@@ -116,6 +116,9 @@ def test_capability_gating_secrets_and_import_checks(
     """Verify st.secrets fallback, env overrides, and static crypto import checks."""
     monkeypatch.delenv("ZKML_STREAMLIT_ENABLE_FHE", raising=False)
     monkeypatch.delenv("ZKML_STREAMLIT_ENABLE_ZKP", raising=False)
+    monkeypatch.delenv("ZKML_STREAMLIT_MAX_FHE_SAMPLES", raising=False)
+    monkeypatch.setattr(validation, "_has_tenseal", lambda: True)
+    monkeypatch.setattr(validation, "_has_ezkl", lambda: False)
     monkeypatch.setattr(
         validation,
         "st",
@@ -133,11 +136,12 @@ def test_capability_gating_secrets_and_import_checks(
     monkeypatch.setenv("ZKML_STREAMLIT_ENABLE_FHE", "yes")
     monkeypatch.setenv("ZKML_STREAMLIT_ENABLE_ZKP", "1")
     monkeypatch.setenv("ZKML_STREAMLIT_MAX_ZKP_SAMPLES", "2")
-    monkeypatch.setattr(validation, "_has_tenseal", lambda: True)
+    monkeypatch.setattr(validation, "_has_tenseal", lambda: False)
     monkeypatch.setattr(validation, "_has_ezkl", lambda: False)
 
     caps_partial = runtime.get_capability_status()
-    assert caps_partial["fhe"].enabled is True
+    assert caps_partial["fhe"].enabled is False
+    assert "unavailable" in caps_partial["fhe"].reason
     assert caps_partial["zkp"].enabled is False
     assert "unavailable" in caps_partial["zkp"].reason
     assert caps_partial["zkp"].max_samples == 2
@@ -181,6 +185,8 @@ def test_text_validation_enforces_fhe_and_zkp_sample_caps(
 ) -> None:
     """Verify FHE and ZKP sample caps raise ValidationError on excess items."""
     shared = _make_shared_runtime(tmp_path)
+    monkeypatch.setattr(validation, "_has_tenseal", lambda: True)
+    monkeypatch.setattr(validation, "_has_ezkl", lambda: True)
     monkeypatch.setenv("ZKML_STREAMLIT_ENABLE_FHE", "true")
     monkeypatch.setenv("ZKML_STREAMLIT_ENABLE_ZKP", "true")
     monkeypatch.setenv("ZKML_STREAMLIT_MAX_FHE_SAMPLES", "3")
@@ -297,6 +303,7 @@ def test_bluesky_limit_capped_for_zkp(
             seen_limits.append(limit)
             return super().search(query_plan, limit=limit, credentials=credentials)
 
+    monkeypatch.setattr(validation, "_has_ezkl", lambda: True)
     monkeypatch.setenv("ZKML_STREAMLIT_ENABLE_ZKP", "true")
     monkeypatch.setenv("ZKML_STREAMLIT_MAX_ZKP_SAMPLES", "1")
     caps = runtime.get_capability_status()
@@ -360,6 +367,7 @@ def test_zkp_prepare_lock_runs_once(
     """Verify ZKP prepares artifacts once behind the shared preparation lock."""
     backend = _CountingZkpBackend(prepared=False)
     shared = _make_shared_runtime(tmp_path, backends={"zkp": backend})
+    monkeypatch.setattr(validation, "_has_ezkl", lambda: True)
     monkeypatch.setenv("ZKML_STREAMLIT_ENABLE_ZKP", "true")
     caps = runtime.get_capability_status()
 

@@ -478,8 +478,8 @@ Verified across all 15 active GitHub checks (`quality-and-tests`, `Codecov LCOV 
 
 | Gate / Tool | Scope | Verified Result |
 | :--- | :--- | :--- |
-| `pytest` + `pytest-cov` | `tests/unit/` + `tests/integration/` (`branch = true`, `80%` floor) | **`141 passed`**, **`93.48%`** total line+branch coverage (`2101` stmts / `110` missed, `444` branches / `48` partial) |
-| Codecov (`branch/main`) | LCOV aggregation (`codecov.yml`, `80%` patch target) | Live Codecov badge (LCOV aggregation alongside `93.48%` raw `pytest-cov` line+branch baseline) |
+| `pytest` + `pytest-cov` | `tests/unit/` + `tests/integration/` (`branch = true`, `80%` floor) | **`160 passed`**, **`93.49%`** total line+branch coverage (`2106` stmts / `110` missed, `444` branches / `48` partial) |
+| Codecov (`branch/main`) | LCOV aggregation (`codecov.yml`, `80%` patch target) | Live Codecov badge (LCOV aggregation alongside `93.49%` raw `pytest-cov` line+branch baseline) |
 | `ruff` / `mypy` / `bandit` / `pip-audit` | `src/`, `tests/`, `scripts/`, `deploy/`, `run_web_app.py` | `0` lint, type, or SAST issues; `0` vulnerabilities in `requirements.txt` (temporary `pillow==13.0.0` / `CVE-2026-137940` exception for `streamlit` documented in `SECURITY.md`) |
 | `scripts/check-upstream-drift.sh` | `.python-version` (`3.14`), `Dockerfile`, `pyproject.toml`, `uv.lock` / `requirements.txt`, Actions SHA pins | Passing (`--offline` & `--online`) |
 | Packaging & Container QA | `scripts/verify_packaging.py`, `scripts/generate_sbom.py`, `package-and-sbom`, `container-smoke` | Clean-env wheel/CLI/health smoke, CycloneDX 1.5 + SPDX 2.3 SBOMs & `SHA256SUMS` passing |
@@ -500,7 +500,7 @@ node --check src/zkml_emotion/web/static/js/app.js
 ```
 
 > [!NOTE]
-> `test_ezkl_backend_end_to_end_prove_verify_and_tamper_rejection` downloads `kzg.srs` and proves inside the `60s` per-job timeout; offline or slow networks may hit that timeout locally while GitHub CI (`ubuntu-latest`) runs the full 141-test suite.
+> `test_ezkl_backend_end_to_end_prove_verify_and_tamper_rejection` downloads `kzg.srs` and proves inside the `60s` per-job timeout; offline or slow networks may hit that timeout locally while GitHub CI (`ubuntu-latest`) runs the full 160-test suite.
 
 ## Packaging & Distribution
 

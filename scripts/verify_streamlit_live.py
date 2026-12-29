@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import os
-import shutil as shutil
 import subprocess  # nosec B404 - invokes static streamlit CLI with shell=False
 import sys
 import time

@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from streamlit.testing.v1 import AppTest
 
-from deploy.streamlit import runtime
+from deploy.streamlit import runtime, validation
 from tests.conftest import (
     FakeEmotionClassifier,
     FakePostFetcher,
@@ -255,6 +255,7 @@ def test_apptest_bluesky_slider_mode_switch_plaintext_to_fhe(
     """Verify switching from plaintext limit=10 to FHE max=3 never crashes st.slider."""
     shared = _make_shared_runtime(tmp_path)
     monkeypatch.setattr(runtime, "get_shared_service", lambda: shared)
+    monkeypatch.setattr(validation, "_has_tenseal", lambda: True)
     monkeypatch.setenv("ZKML_STREAMLIT_ENABLE_FHE", "true")
     monkeypatch.setenv("ZKML_STREAMLIT_MAX_FHE_SAMPLES", "3")
 
